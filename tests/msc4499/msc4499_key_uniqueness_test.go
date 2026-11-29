@@ -3314,10 +3314,10 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(oldestFillerPub), "Expected the filler payload to be admitted")
 
 	// Phase 3: Rotate the origin to a new active key and publish a full
-	// 2,998-entry old_verify_keys payload: event-backed key A plus 2,997 new
+	// 2,999-entry old_verify_keys payload: event-backed key A plus 2,998 new
 	// unbacked retired fillers. Combined with the two phase-1 fillers, that
-	// leaves 3,000 unbacked retired bodies plus event-backed A: 3,001 bodies,
-	// exactly one over the ceiling. A remains pinned by its accepted PDU, without
+	// leaves 3,001 retired bodies: 2 + 2,998 unbacked plus A, exactly one over
+	// the ceiling. A remains pinned by its accepted PDU, without
 	// depending on the implementation to locally materialize any extra retired
 	// entry that is absent from the served response. Key A should survive that
 	// eviction pass because hs1 retains an accepted PDU signed by A, while the
@@ -3329,7 +3329,7 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	verifyKeys := map[gomatrixserverlib.KeyID]ed25519.PublicKey{
 		keyIDB: pubKeyB,
 	}
-	oldVerifyKeys := make(map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey, 2998)
+	oldVerifyKeys := make(map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey, 2999)
 	oldVerifyKeys[keyIDA] = gomatrixserverlib.OldVerifyKey{
 		VerifyKey: gomatrixserverlib.VerifyKey{
 			Key: spec.Base64Bytes(pubKeyA),
@@ -3339,7 +3339,7 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 		ExpiredTS: spec.AsTimestamp(time.Now().Add(-96 * time.Hour)),
 	}
 
-	for i := 0; i < 2997; i++ {
+	for i := 0; i < 2998; i++ {
 		pub, _, err := ed25519.GenerateKey(rand.Reader)
 		must.NotError(t, fmt.Sprintf("failed to generate unbacked key %d", i), err)
 		kid := gomatrixserverlib.KeyID(fmt.Sprintf("ed25519:msc4499_unbacked_%04d", i))
@@ -3382,8 +3382,8 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(recentFillerPub),
 		"Expected the recent phase-1 filler to survive the retention cap")
 
-	// Sanity-check that a newer unbacked filler from the 2,998-entry
-	// phase-2 response was retained, so the empty result above is specifically
+	// Sanity-check that a newer unbacked filler from the 2,999-entry
+	// phase-3 response was retained, so the empty result above is specifically
 	// evidence of quota eviction rather than a failed fetch.
 	newerFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_unbacked_0000")
 	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(newerFillerKeyID), 0)
