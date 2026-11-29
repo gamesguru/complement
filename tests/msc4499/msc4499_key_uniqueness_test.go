@@ -3213,7 +3213,7 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 
 	originName := srv.ServerName()
 
-	// Phase 1: hs1 learns active key A and accepts a PDU signed by it. Two
+	// Phase 1: hs1 learns active key A and accepts a PDU signed by it. Three
 	// unbacked retired fillers seed the later quota-pressure case.
 	pubKeyA, privKeyA, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate event-backed key A", err)
@@ -3226,6 +3226,9 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	recentFillerPub, _, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate recent filler key", err)
 	recentFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_recent_unbacked")
+	middleFillerPub, _, err := ed25519.GenerateKey(rand.Reader)
+	must.NotError(t, "failed to generate middle filler key", err)
+	middleFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_middle_unbacked")
 	mockKeyServer := &MockKeyServer{
 		serverName: originName,
 		keyID:      keyIDA,
@@ -3307,6 +3310,10 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 			VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(recentFillerPub)},
 			ExpiredTS: spec.AsTimestamp(time.Now().Add(-30 * time.Hour)),
 		},
+		middleFillerKeyID: {
+			VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(middleFillerPub)},
+			ExpiredTS: spec.AsTimestamp(time.Now().Add(-48 * time.Hour)),
+		},
 	}
 	mockKeyServer.validUntil = time.Now().Add(36 * time.Hour)
 	mockKeyServer.mu.Unlock()
@@ -3315,13 +3322,13 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 
 	// Phase 3: Rotate the origin to a new active key and publish a full
 	// 2,999-entry old_verify_keys payload: event-backed key A plus 2,998 new
-	// unbacked retired fillers. Combined with the two phase-1 fillers, that
-	// leaves 3,001 retired bodies: 2 + 2,998 unbacked plus A, exactly one over
-	// the ceiling. A remains pinned by its accepted PDU, without
-	// depending on the implementation to locally materialize any extra retired
-	// entry that is absent from the served response. Key A should survive that
-	// eviction pass because hs1 retains an accepted PDU signed by A, while the
-	// oldest unbacked filler should be evicted.
+	// unbacked retired fillers. Combined with the three phase-1 fillers, that
+	// leaves 3,001 unbacked retired bodies -- one over the ceiling -- while A
+	// is event-backed and exempt from that ceiling. A remains retained because
+	// an accepted PDU depends on it, independent of its expiry ranking and of
+	// any local materialization of entries absent from the served response.
+	// The oldest unbacked filler should be evicted; the other two, which phase
+	// 3 omits, must survive from accumulated history.
 	pubKeyB, privKeyB, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate active key B", err)
 	keyIDB := gomatrixserverlib.KeyID("ed25519:msc4499_active_b")
@@ -3376,11 +3383,14 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Expected oldest unbacked filler key %s to be evicted once the retained set reached 3001 entries: got %q want \"\"", oldestFillerKeyID, foundKey)
 	}
 
-	// The phase-1 filler newer than the evicted oldest key was omitted from
+	// The phase-1 fillers newer than the evicted oldest key were omitted from
 	// phase 2 and must still be retained from accumulated history.
 	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(recentFillerKeyID), 0)
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(recentFillerPub),
 		"Expected the recent phase-1 filler to survive the retention cap")
+	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(middleFillerKeyID), 0)
+	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(middleFillerPub),
+		"Expected the middle phase-1 filler to survive the retention cap")
 
 	// Sanity-check that a newer unbacked filler from the 2,999-entry
 	// phase-3 response was retained, so the empty result above is specifically
