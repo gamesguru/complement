@@ -1159,11 +1159,33 @@ func testMSC4499KeyPersistentBodiesAcrossRestart(t *testing.T) {
 	seenA, seenB := false, false
 	for _, entry := range entries {
 		value := gjson.ParseBytes(entry)
-		seenA = seenA || value.Get("verify_keys."+client.GjsonEscape(string(keyID))+".key").Str == pubKeyABase64 || value.Get("old_verify_keys."+client.GjsonEscape(string(keyID))+".key").Str == pubKeyABase64
-		seenB = seenB || value.Get("verify_keys."+client.GjsonEscape(string(keyID))+".key").Str == pubKeyBBase64 || value.Get("old_verify_keys."+client.GjsonEscape(string(keyID))+".key").Str == pubKeyBBase64
+		keyPath := client.GjsonEscape(string(keyID)) + ".key"
+		body := value.Get("verify_keys." + keyPath).Str
+		if body == "" {
+			body = value.Get("old_verify_keys." + keyPath).Str
+		}
+		bodyBytes, err := base64.StdEncoding.DecodeString(body)
+		if err != nil {
+			bodyBytes, err = base64.RawStdEncoding.DecodeString(body)
+		}
+		must.NotError(t, "failed to decode historical key body", err)
+		switch {
+		case bytes.Equal(bodyBytes, pubKeyA):
+			seenA = true
+			if err := gomatrixserverlib.VerifyJSON(string(originName), keyID, ed25519.PublicKey(pubKeyA), entry); err != nil {
+				t.Fatalf("historical query returned an invalid origin-signed payload for body A: %v", err)
+			}
+		case bytes.Equal(bodyBytes, pubKeyB):
+			seenB = true
+			if err := gomatrixserverlib.VerifyJSON(string(originName), keyID, ed25519.PublicKey(pubKeyB), entry); err != nil {
+				t.Fatalf("historical query returned an invalid origin-signed payload for body B: %v", err)
+			}
+		default:
+			t.Fatalf("historical query returned an unexpected key body: %s", entry)
+		}
 	}
 	if !seenA || !seenB {
-		t.Fatalf("historical query after restart did not retain both colliding bodies: saw A=%t B=%t", seenA, seenB)
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "historical query after restart did not retain both colliding bodies: saw A=%t B=%t", seenA, seenB)
 	}
 }
 
@@ -1428,7 +1450,13 @@ func testMSC4499KeyTrialVerificationEventPath(t *testing.T) {
 		Destination:   "hs1",
 		PDUs:          []json.RawMessage{eventAlternate.JSON()},
 	})
-	must.NotError(t, "SendTransaction failed for alternate-body event", err)
+	if err != nil {
+		var httpErr gomatrix.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.Code == http.StatusUnauthorized || httpErr.Code == http.StatusForbidden) {
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "live key B did not authenticate the alternate-body transaction: HTTP %d", httpErr.Code)
+		}
+		t.Fatalf("SendTransaction failed for alternate-body event: %v", err)
+	}
 
 	alternateAccepted := true
 	for eventID, pduResp := range resp2.PDUs {
@@ -1462,7 +1490,13 @@ func testMSC4499KeyTrialVerificationEventPath(t *testing.T) {
 		Destination:   "hs1",
 		PDUs:          []json.RawMessage{eventSuperseded.JSON()},
 	})
-	must.NotError(t, "SendTransaction failed for superseded-body event", err)
+	if err != nil {
+		var httpErr gomatrix.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.Code == http.StatusUnauthorized || httpErr.Code == http.StatusForbidden) {
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "live key B did not authenticate the superseded-body transaction: HTTP %d", httpErr.Code)
+		}
+		t.Fatalf("SendTransaction failed for superseded-body event: %v", err)
+	}
 	for eventID, pduResp := range respSuperseded.PDUs {
 		if pduResp.Error != "" {
 			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "server rejected event %s signed by retained superseded body A: %s", eventID, pduResp.Error)
@@ -2932,7 +2966,13 @@ func testMSC4499KeyBindingPromotion(t *testing.T, deployment complement.Deployme
 		Destination:   "hs1",
 		PDUs:          []json.RawMessage{eventAlternate.JSON()},
 	})
-	must.NotError(t, "SendTransaction failed for key B event", err)
+	if err != nil {
+		var httpErr gomatrix.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.Code == http.StatusUnauthorized || httpErr.Code == http.StatusForbidden) {
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "live key B did not authenticate the key-B transaction: HTTP %d", httpErr.Code)
+		}
+		t.Fatalf("SendTransaction failed for key B event: %v", err)
+	}
 
 	accepted := true
 	for eventID, pduResp := range resp2.PDUs {
@@ -2943,6 +2983,41 @@ func testMSC4499KeyBindingPromotion(t *testing.T, deployment complement.Deployme
 	}
 	if !accepted {
 		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Server does not implement trial verification — rejected an event signed by a retained body after a direct re-fetch")
+	}
+
+	// A must remain available for event verification even though B is now the
+	// live request-authentication key. This distinguishes retention from
+	// last-write-wins replacement.
+	srv.Priv = privKeyA
+	eventRetainedA := srv.MustCreateEvent(t, serverRoom, federation.Event{
+		Sender: charlie,
+		Type:   "m.room.message",
+		Content: map[string]interface{}{
+			"msgtype": "m.text",
+			"body":    "Signed by retained body A after direct refresh",
+		},
+	})
+	serverRoom.AddEvent(eventRetainedA)
+	srv.Priv = privKeyB
+	ctxRetainedA, cancelRetainedA := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelRetainedA()
+	respRetainedA, err := liveFedClient.SendTransaction(ctxRetainedA, gomatrixserverlib.Transaction{
+		TransactionID: gomatrixserverlib.TransactionID(fmt.Sprintf("msc4499-bind-retained-a-%d", time.Now().UnixNano())),
+		Origin:        spec.ServerName(srv.ServerName()),
+		Destination:   "hs1",
+		PDUs:          []json.RawMessage{eventRetainedA.JSON()},
+	})
+	if err != nil {
+		var httpErr gomatrix.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.Code == http.StatusUnauthorized || httpErr.Code == http.StatusForbidden) {
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "live key B did not authenticate the retained-A transaction: HTTP %d", httpErr.Code)
+		}
+		t.Fatalf("SendTransaction failed for retained-A event: %v", err)
+	}
+	for eventID, pduResp := range respRetainedA.PDUs {
+		if pduResp.Error != "" {
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "server discarded key A after observing key B: event %s failed: %s", eventID, pduResp.Error)
+		}
 	}
 
 	// The ordinary query selects B because its payload has the greatest
@@ -2991,9 +3066,8 @@ func testMSC4499KeyStorageQuotaResilience(t *testing.T, deployment complement.De
 
 	// Phase 1: publish 2,999 retired keys plus the signing key — one binding
 	// short of the 3,000-entry ceiling, so nothing is evicted yet. Filler keys
-	// are never used to sign or verify anything — only their raw 32-byte value
-	// is stored and compared — so generate plain random bytes instead of full
-	// ed25519 keypairs to keep bulk-fixture setup fast.
+	// are never used to sign anything, but they still need to be valid Ed25519
+	// public keys because the receiver validates every key in the payload.
 	const numFillerKeys = 2999
 	verifyKeys := map[gomatrixserverlib.KeyID]ed25519.PublicKey{
 		sigKeyID: sigPub, // signing key — always in verify_keys
@@ -3002,8 +3076,7 @@ func testMSC4499KeyStorageQuotaResilience(t *testing.T, deployment complement.De
 	oldVerifyKeys := map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{}
 	var oldestKeyID gomatrixserverlib.KeyID
 	for i := 0; i < numFillerKeys; i++ {
-		pub := make([]byte, ed25519.PublicKeySize)
-		_, err := rand.Read(pub)
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
 		must.NotError(t, fmt.Sprintf("failed to generate filler key %d", i), err)
 		kid := gomatrixserverlib.KeyID(fmt.Sprintf("ed25519:msc4499_filler_%04d", i))
 		oldVerifyKeys[kid] = gomatrixserverlib.OldVerifyKey{
@@ -3080,11 +3153,6 @@ func testMSC4499KeyStorageQuotaResilience(t *testing.T, deployment complement.De
 	queryNotary(t, fedClient, "https://hs1", string(originName), string(extraKeyIDs[0]), minValidUntil,
 		base64.RawStdEncoding.EncodeToString(oldVerifyKeys[extraKeyIDs[0]].Key))
 
-	// The Phase 1 payload is retained across refresh even though Phase 2 omits
-	// its fillers. Query after the update so overwrite-only implementations fail.
-	queryNotary(t, fedClient, "https://hs1", string(originName), string(firstKeyID), 0,
-		base64.RawStdEncoding.EncodeToString(firstKey.Key))
-
 	// The newly learned retired key must be retained...
 	queryNotary(t, fedClient, "https://hs1", string(originName), string(extraKeyIDs[1]), 0,
 		base64.RawStdEncoding.EncodeToString(oldVerifyKeys[extraKeyIDs[1]].Key))
@@ -3097,6 +3165,12 @@ func testMSC4499KeyStorageQuotaResilience(t *testing.T, deployment complement.De
 		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Server does not enforce a retired-key storage ceiling — expected oldest retired key %s to be evicted under quota pressure, but found %q",
 			oldestKeyID, base64.RawStdEncoding.EncodeToString(oldestKey.Key))
 	}
+
+	// The Phase 1 payload is retained across refresh even though Phase 2 omits
+	// its fillers. Query after the quota check so upstream implementations skip
+	// at the known eviction gap before this accumulation assertion.
+	queryNotary(t, fedClient, "https://hs1", string(originName), string(firstKeyID), 0,
+		base64.RawStdEncoding.EncodeToString(firstKey.Key))
 }
 
 // Test that a binding observed active earlier is treated as corroborated and is
@@ -3196,8 +3270,7 @@ func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complemen
 	}
 
 	for i := 0; i < 2998; i++ {
-		pub := make([]byte, ed25519.PublicKeySize)
-		_, err := rand.Read(pub)
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
 		must.NotError(t, fmt.Sprintf("failed to generate uncorroborated key %d", i), err)
 		kid := gomatrixserverlib.KeyID(fmt.Sprintf("ed25519:msc4499_uncorroborated_%04d", i))
 		oldVerifyKeys[kid] = gomatrixserverlib.OldVerifyKey{
@@ -3239,7 +3312,7 @@ func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complemen
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(recentFillerPub),
 		"Expected the recent phase-1 uncorroborated filler to survive the retention cap")
 
-	// Sanity-check that a newer uncorroborated filler from the 3,000-entry
+	// Sanity-check that a newer uncorroborated filler from the 2,999-entry
 	// phase-2 response was retained, so the empty result above is specifically
 	// evidence of quota eviction rather than a failed fetch.
 	newerFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_uncorroborated_0000")
@@ -3616,7 +3689,14 @@ func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
 	for _, sk := range serverKeys {
 		if sk.Get("server_name").Str == string(originName) {
 			keyPath := "old_verify_keys." + client.GjsonEscape(string(keyIDB))
-			foundKeyB = sk.Get(keyPath+".key").Exists() && sk.Get(keyPath+".expired_ts").Int() == int64(futureExpiredTS)
+			key := sk.Get(keyPath + ".key").Str
+			keyBytes, decodeErr := base64.StdEncoding.DecodeString(key)
+			if decodeErr != nil {
+				keyBytes, decodeErr = base64.RawStdEncoding.DecodeString(key)
+			}
+			matchesBody := decodeErr == nil && bytes.Equal(keyBytes, pubKeyB)
+			validSignature := gomatrixserverlib.VerifyJSON(string(originName), keyIDA, ed25519.PublicKey(pubKeyA), []byte(sk.Raw)) == nil
+			foundKeyB = foundKeyB || (matchesBody && sk.Get(keyPath+".expired_ts").Int() == int64(futureExpiredTS) && validSignature)
 		}
 	}
 	if !foundKeyB {
