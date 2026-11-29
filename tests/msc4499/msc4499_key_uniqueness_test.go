@@ -1264,7 +1264,7 @@ func testMSC4499KeyNotaryMustNotPatchCollidingResponse(t *testing.T) {
 	mockKeyServer.mu.Unlock()
 
 	// Force a re-fetch that will hit the collision.
-	minValidUntil := mockKeyServer.validUntil.Add(time.Hour).UnixMilli()
+	minValidUntil := time.Now().Add(25 * time.Hour).UnixMilli()
 	rawEntry := queryNotaryRawEntry(t, fedClient, "https://hs1", string(originName), string(keyID), minValidUntil)
 
 	if rawEntry == nil {
