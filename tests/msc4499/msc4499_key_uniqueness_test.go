@@ -742,6 +742,7 @@ func TestMSC4499Key(t *testing.T) {
 			t.Run("TrialVerificationEventPath", testMSC4499KeyTrialVerificationEventPath)
 			t.Run("AlternateBodyStateEvent", testMSC4499KeyAlternateBodyStateEvent)
 			t.Run("HistoricalQueryReturnsRetainedPayloads", testMSC4499KeyHistoricalQueryReturnsRetainedPayloads)
+			t.Run("ConflictingHistoricalQueryFlagsRejected", testMSC4499KeyConflictingHistoricalQueryFlagsRejected)
 		})
 	})
 
@@ -797,6 +798,25 @@ func TestMSC4499Key(t *testing.T) {
 			})
 		})
 	})
+}
+
+func testMSC4499KeyConflictingHistoricalQueryFlagsRejected(t *testing.T) {
+	deployment := complement.Deploy(t, 1)
+	defer deployment.Destroy(t)
+
+	fedClient := &http.Client{Timeout: 10 * time.Second, Transport: deployment.RoundTripper()}
+	body := []byte(`{"server_keys":{"example.org":{"ed25519:test":{"minimum_valid_until_ts":0,"include_historical":true,"tk.nutra.msc4499.include_historical":false}}}}`)
+	resp, err := fedClient.Post("https://hs1/_matrix/key/v2/query", "application/json", bytes.NewReader(body))
+	skipOnNotaryTimeout(t, fedClient, err)
+	must.NotError(t, "failed to POST conflicting notary query", err)
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	must.NotError(t, "failed to read conflicting notary query response", err)
+	must.Equal(t, resp.StatusCode, http.StatusBadRequest, "conflicting historical query flags must return HTTP 400")
+	if got := gjson.GetBytes(respBody, "errcode").Str; got != "M_INVALID_PARAM" {
+		t.Fatalf("conflicting historical query flags errcode = %q, want M_INVALID_PARAM (response: %s)", got, respBody)
+	}
 }
 
 // testFederationRequestAuthenticationKeyScope keeps X-Matrix request
@@ -1266,13 +1286,15 @@ func testMSC4499KeyNotaryMustNotPatchCollidingResponse(t *testing.T) {
 	// Force a re-fetch that will hit the collision.
 	minValidUntil := time.Now().Add(25 * time.Hour).UnixMilli()
 	rawEntry := queryNotaryRawEntry(t, fedClient, "https://hs1", string(originName), string(keyID), minValidUntil)
+	mockKeyServer.mu.Lock()
+	requestCount := mockKeyServer.requestCount
+	mockKeyServer.mu.Unlock()
+	if requestCount < 2 {
+		t.Fatalf("expected notary to re-fetch colliding key B (at least 2 origin requests), got %d", requestCount)
+	}
 
 	if rawEntry == nil {
-		// Declining to serve the entry at all (rather than a hybrid) is also
-		// a compliant way to satisfy "MUST NOT patch"; nothing further to
-		// check against a signature.
-		t.Logf("hs1 omitted the server_keys entry for %s rather than patching it — compliant", originName)
-		return
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "MSC4499 notary omitted colliding key entry for %s despite B satisfying minimum_valid_until_ts", originName)
 	}
 
 	result := gjson.ParseBytes(rawEntry)
