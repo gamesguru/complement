@@ -735,7 +735,7 @@ func TestMSC4499Key(t *testing.T) {
 			})
 
 			t.Run("NotaryMustNotPatchCollidingResponse", testMSC4499KeyNotaryMustNotPatchCollidingResponse)
-			t.Run("DirectRefreshUpdatesLivePayload", testMSC4499KeyDirectRefreshUpdatesLivePayload)
+			t.Run("RefreshUpdatesOrdinaryQuerySelection", testMSC4499KeyRefreshUpdatesOrdinaryQuerySelection)
 		})
 
 		t.Run("§4", func(t *testing.T) {
@@ -3455,9 +3455,9 @@ func testMSC4499KeyBackoffClearedOnSuccess(t *testing.T) {
 }
 
 // Test that a direct refresh after an older notary payload expires updates the
-// live payload used by ordinary queries, while the collision remains retained
+// ordinary notary-query selection, while the collision remains retained
 // for historical event verification.
-func testMSC4499KeyDirectRefreshUpdatesLivePayload(t *testing.T) {
+func testMSC4499KeyRefreshUpdatesOrdinaryQuerySelection(t *testing.T) {
 	deployment := deployMSC4499TrustedNotary(t)
 	defer deployment.Destroy(t)
 
