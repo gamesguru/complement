@@ -674,7 +674,7 @@ func federationClientWithSigningKey(
 //	§7  Recovery from key loss
 //	§8  Historical event verification
 //	§9  Storage considerations         (the CUMULATIVE 3,000-entry retention
-//	                                     ceiling / eviction / corroboration
+//	                                     ceiling / event-backed retention
 //	                                     tiers)
 //
 // §n is its own t.Run() level below each leaf's parent group, so it's
@@ -696,7 +696,7 @@ func TestMSC4499Key(t *testing.T) {
 		// VerifyKeysCeiling tests the PER-RESPONSE 50-active-key ceiling (§3):
 		// one oversized payload, rejected wholesale — the same shape as the
 		// JSON-parsing tests below, NOT the cumulative cross-response eviction
-		// that CorroborationTierRetention/StorageQuotaResilience test under
+		// that EventBackedKeyRetention/StorageQuotaResilience test under
 		// System (§9). It gets its own deployment: pairing it with those two
 		// would make one test's saturation silently change another's
 		// pass/fail reason.
@@ -722,7 +722,7 @@ func TestMSC4499Key(t *testing.T) {
 		t.Run("§3", func(t *testing.T) {
 			// BindingPromotion is the only trusted-notary test that doesn't push
 			// hs1's key store toward its retention ceiling, so it's the only one
-			// safe to share a deployment with. CorroborationTierRetention (under
+			// safe to share a deployment with. EventBackedKeyRetention (under
 			// System, below) floods old_verify_keys with 3001 entries (same
 			// saturation pattern as StorageQuotaResilience), so it gets its own
 			// deployment rather than being grouped here — pairing it would make
@@ -756,6 +756,7 @@ func TestMSC4499Key(t *testing.T) {
 			t.Run("LostKeyPublicationHistoricalVerification", testMSC4499KeyLostKeyPublicationHistoricalVerification)
 		})
 		t.Run("§8", func(t *testing.T) {
+			t.Run("ExpiredTsMaxOrderIndependent", testMSC4499KeyExpiredTsMaxOrderIndependent)
 			t.Run("ExpiredTsSanityCheck", testMSC4499KeyExpiredTSSanityCheck)
 			t.Run("HistoricalEventVerification", testMSC4499KeyHistoricalEventVerification)
 			t.Run("ActiveKeyValidUntilEnforcement", testMSC4499KeyActiveKeyValidUntilEnforcement)
@@ -779,17 +780,17 @@ func TestMSC4499Key(t *testing.T) {
 			t.Run("AdminStartupGuardrails", testMSC4499KeyAdminStartupGuardrails)
 		})
 
-		// CorroborationTierRetention and StorageQuotaResilience each get their
-		// own deployment: both deliberately push a homeserver's key store to
-		// (and past) its CUMULATIVE retention ceiling, so sharing a deployment
+		// EventBackedKeyRetention and StorageQuotaResilience each get their
+		// own deployment: both deliberately pressure a homeserver's key store,
+		// so sharing a deployment
 		// between them (or with BindingPromotion/VerifyKeysCeiling above)
 		// risks one test's saturation silently changing another's pass/fail
 		// reason.
 		t.Run("§9", func(t *testing.T) {
-			t.Run("CorroborationTierRetention", func(t *testing.T) {
+			t.Run("EventBackedKeyRetention", func(t *testing.T) {
 				deployment := complement.Deploy(t, 1)
 				defer deployment.Destroy(t)
-				testMSC4499KeyCorroborationTierRetention(t, deployment)
+				testMSC4499KeyEventBackedKeyRetention(t, deployment)
 			})
 			t.Run("StorageQuotaResilience", func(t *testing.T) {
 				deployment := complement.Deploy(t, 1)
@@ -3195,39 +3196,39 @@ func testMSC4499KeyStorageQuotaResilience(t *testing.T, deployment complement.De
 		base64.RawStdEncoding.EncodeToString(firstKey.Key))
 }
 
-// Test that a binding observed active earlier is treated as corroborated and is
-// retained ahead of uncorroborated retired keys when the retired-key ceiling is hit.
-//
-// Per MSC4499 L584-589: corroborated retired keys are retained before
-// uncorroborated retired keys, regardless of effective retirement timestamp.
-func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complement.Deployment) {
+// An accepted PDU pins the signing-key body needed to verify it while storage
+// pressure evicts retired bodies with no retained accepted events.
+func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.Deployment) {
 	fedClient := &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: deployment.RoundTripper(),
 	}
 
-	srv := federation.NewServer(t, deployment)
+	srv := federation.NewServer(t, deployment,
+		federation.HandleMakeSendJoinRequests(),
+		federation.HandleTransactionRequests(nil, nil),
+	)
 	cancel := srv.Listen()
 	defer cancel()
 
 	originName := srv.ServerName()
 
-	// Phase 1: Learn key A while it is active via a direct fetch. This is
-	// what should corroborate the binding for later retention decisions --
-	// hs2 isn't involved in this test despite the shared trusted-notary
-	// deployment; only hs1's own direct-fetch retirement/eviction logic is
-	// under test here. The same response also seeds one uncorroborated retired
-	// filler key so phase 2 can deterministically push the cumulative retained
-	// retired set to 3,001 using served data alone.
+	// Phase 1: hs1 learns active key A and accepts a PDU signed by it. Three
+	// unbacked retired fillers seed the later quota-pressure case.
 	pubKeyA, privKeyA, err := ed25519.GenerateKey(rand.Reader)
-	must.NotError(t, "failed to generate corroborated key A", err)
-	keyIDA := gomatrixserverlib.KeyID("ed25519:msc4499_corroborated_a")
+	must.NotError(t, "failed to generate event-backed key A", err)
+	keyIDA := gomatrixserverlib.KeyID("ed25519:msc4499_event_backed_a")
+	srv.KeyID = keyIDA
+	srv.Priv = privKeyA
 	oldestFillerPub, _, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate oldest filler key", err)
-	oldestFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_oldest_uncorroborated")
+	oldestFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_oldest_unbacked")
 	recentFillerPub, _, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate recent filler key", err)
-	recentFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_recent_uncorroborated")
+	recentFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_recent_unbacked")
+	middleFillerPub, _, err := ed25519.GenerateKey(rand.Reader)
+	must.NotError(t, "failed to generate middle filler key", err)
+	middleFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_middle_unbacked")
 
 	mockKeyServer := &MockKeyServer{
 		serverName: originName,
@@ -3237,41 +3238,98 @@ func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complemen
 		verifyKeys: map[gomatrixserverlib.KeyID]ed25519.PublicKey{
 			keyIDA: pubKeyA,
 		},
-		oldVerifyKeys: map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{
-			oldestFillerKeyID: {
-				VerifyKey: gomatrixserverlib.VerifyKey{
-					Key: spec.Base64Bytes(oldestFillerPub),
-				},
-				ExpiredTS: spec.AsTimestamp(time.Now().Add(-72 * time.Hour)),
-			},
-			recentFillerKeyID: {
-				VerifyKey: gomatrixserverlib.VerifyKey{
-					Key: spec.Base64Bytes(recentFillerPub),
-				},
-				ExpiredTS: spec.AsTimestamp(time.Now().Add(-30 * time.Hour)),
-			},
-		},
-		validUntil: time.Now().Add(500 * time.Millisecond),
+		oldVerifyKeys: map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{},
+		validUntil:    time.Now().Add(24 * time.Hour),
 	}
 
 	srv.Mux().Handle("/_matrix/key/v2/server", mockKeyServer).Methods("GET")
 	srv.Mux().Handle("/_matrix/key/v2/server/", mockKeyServer).Methods("GET")
 	srv.Mux().Handle("/_matrix/key/v2/server/{keyID}", mockKeyServer).Methods("GET")
 
+	alice := deployment.Register(t, "hs1", helpers.RegistrationOpts{})
+	ver := alice.GetDefaultRoomVersion(t)
+	charlie := srv.UserID("charlie")
+	serverRoom := srv.MustMakeRoom(t, ver, federation.InitialRoomEvents(ver, charlie))
+	roomAlias := srv.MakeAliasMapping("event_backed_retention", serverRoom.RoomID)
+	alice.MustJoinRoom(t, roomAlias, []spec.ServerName{originName})
+	_, since := alice.MustSync(t, client.SyncReq{})
+
 	pubKeyABase64 := base64.RawStdEncoding.EncodeToString(pubKeyA)
 	queryNotary(t, fedClient, "https://hs1", string(originName), string(keyIDA), 0, pubKeyABase64)
 
-	time.Sleep(1 * time.Second)
+	// Make A event-backed: hs1 accepts and stores a PDU whose signature A verifies.
+	pdu := buildEventWithSigningKey(t, serverRoom, originName, keyIDA, privKeyA, time.Now(), federation.Event{
+		Sender: charlie,
+		Type:   "m.room.message",
+		Content: map[string]interface{}{
+			"msgtype": "m.text",
+			"body":    "Keep the key needed to verify this retained event",
+		},
+	})
+	serverRoom.AddEvent(pdu)
+	liveFedClient := federationClientWithSigningKey(deployment, originName, keyIDA, privKeyA)
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCtx()
+	response, err := liveFedClient.SendTransaction(ctx, gomatrixserverlib.Transaction{
+		TransactionID: gomatrixserverlib.TransactionID(fmt.Sprintf("msc4499-event-backed-%d", time.Now().UnixNano())),
+		Origin:        originName,
+		Destination:   "hs1",
+		PDUs:          []json.RawMessage{pdu.JSON()},
+	})
+	must.NotError(t, "failed to send event-backed PDU", err)
+	eventID := string(pdu.EventID())
+	pduResult, ok := response.PDUs[eventID]
+	if !ok {
+		t.Fatalf("hs1 returned no PDU result for event-backed event %s", eventID)
+	}
+	if pduResult.Error != "" {
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "hs1 rejected event-backed PDU %s: %s", eventID, pduResult.Error)
+	}
+	time.Sleep(500 * time.Millisecond)
+	syncResp, _ := alice.MustSync(t, client.SyncReq{Since: since, TimeoutMillis: "0"})
+	events := syncResp.Get("rooms.join." + client.GjsonEscape(serverRoom.RoomID) + ".timeline.events").Array()
+	retained := false
+	for _, event := range events {
+		if event.Get("event_id").Str == eventID {
+			retained = true
+			break
+		}
+	}
+	if !retained {
+		t.Fatalf("hs1 returned success but did not retain event-backed PDU %s", eventID)
+	}
 
-	// Phase 2: Rotate the origin to a new active key and publish a full
-	// 2,999-entry old_verify_keys payload: corroborated retired key A plus
-	// 2,998 new uncorroborated retired fillers. Combined with the two fillers
-	// learned in phase 1, that deterministically brings the cumulative retained
-	// retired set to 3,001 -- one over the ceiling -- without
+	// Add the fillers in a later signed payload, separate from the payload
+	// pinned by A's accepted PDU.
+	mockKeyServer.mu.Lock()
+	mockKeyServer.oldVerifyKeys = map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{
+		oldestFillerKeyID: {
+			VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(oldestFillerPub)},
+			ExpiredTS: spec.AsTimestamp(time.Now().Add(-72 * time.Hour)),
+		},
+		recentFillerKeyID: {
+			VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(recentFillerPub)},
+			ExpiredTS: spec.AsTimestamp(time.Now().Add(-30 * time.Hour)),
+		},
+		middleFillerKeyID: {
+			VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(middleFillerPub)},
+			ExpiredTS: spec.AsTimestamp(time.Now().Add(-48 * time.Hour)),
+		},
+	}
+	mockKeyServer.validUntil = time.Now().Add(36 * time.Hour)
+	mockKeyServer.mu.Unlock()
+	foundKey := queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(oldestFillerKeyID), time.Now().Add(25*time.Hour).UnixMilli())
+	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(oldestFillerPub), "Expected the filler payload to be admitted")
+
+	// Phase 3: Rotate the origin to a new active key and publish a full
+	// 2,999-entry old_verify_keys payload: event-backed key A plus 2,998 new
+	// unbacked retired fillers. Combined with the three phase-1 fillers, that
+	// leaves 3,001 unbacked retired bodies -- one over their ceiling -- while A
+	// remains pinned by its accepted PDU, without
 	// depending on the implementation to locally materialize any extra retired
 	// entry that is absent from the served response. Key A should survive that
-	// eviction pass because hs1 already saw it active before this retirement
-	// happened, while the oldest uncorroborated filler should be evicted.
+	// eviction pass because hs1 retains an accepted PDU signed by A, while the
+	// oldest unbacked filler should be evicted.
 	pubKeyB, privKeyB, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate active key B", err)
 	keyIDB := gomatrixserverlib.KeyID("ed25519:msc4499_active_b")
@@ -3284,17 +3342,15 @@ func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complemen
 		VerifyKey: gomatrixserverlib.VerifyKey{
 			Key: spec.Base64Bytes(pubKeyA),
 		},
-		// Deliberately retire A before every uncorroborated key, including the
-		// 72-hour-old phase-1 filler. A server that evicts purely by age would
-		// otherwise drop A first, so A surviving only demonstrates the
-		// corroboration tier rule if it is the oldest eligible binding here.
+		// Retire A before the unbacked fillers. Its survival must come from the
+		// accepted PDU dependency, not expiry recency.
 		ExpiredTS: spec.AsTimestamp(time.Now().Add(-96 * time.Hour)),
 	}
 
 	for i := 0; i < 2998; i++ {
 		pub, _, err := ed25519.GenerateKey(rand.Reader)
-		must.NotError(t, fmt.Sprintf("failed to generate uncorroborated key %d", i), err)
-		kid := gomatrixserverlib.KeyID(fmt.Sprintf("ed25519:msc4499_uncorroborated_%04d", i))
+		must.NotError(t, fmt.Sprintf("failed to generate unbacked key %d", i), err)
+		kid := gomatrixserverlib.KeyID(fmt.Sprintf("ed25519:msc4499_unbacked_%04d", i))
 		oldVerifyKeys[kid] = gomatrixserverlib.OldVerifyKey{
 			VerifyKey: gomatrixserverlib.VerifyKey{
 				Key: spec.Base64Bytes(pub),
@@ -3313,10 +3369,10 @@ func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complemen
 	mockKeyServer.requestCount = 0
 	mockKeyServer.mu.Unlock()
 
-	minValidUntil := time.Now().Add(1 * time.Hour).UnixMilli()
-	foundKey := queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(keyIDA), minValidUntil)
+	minValidUntil := time.Now().Add(37 * time.Hour).UnixMilli()
+	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(keyIDA), minValidUntil)
 	must.Equal(t, foundKey, pubKeyABase64,
-		"Expected corroborated retired key A to survive the ceiling ahead of uncorroborated retired keys")
+		"Expected event-backed retired key A to survive the ceiling ahead of unbacked retired keys")
 
 	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(oldestFillerKeyID), 0)
 	if foundKey != "" {
@@ -3325,28 +3381,31 @@ func testMSC4499KeyCorroborationTierRetention(t *testing.T, deployment complemen
 		// pressure (Dendrite confirmed with this exact message in CI). Skip
 		// here, at the point of divergence, so the run up to this point still
 		// produces normal debug output.
-		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Expected oldest uncorroborated filler key %s to be evicted once the retained set reached 3001 entries: got %q want \"\"", oldestFillerKeyID, foundKey)
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Expected oldest unbacked filler key %s to be evicted once the retained set reached 3001 entries: got %q want \"\"", oldestFillerKeyID, foundKey)
 	}
 
-	// The phase-1 filler that is newer than the evicted oldest key was omitted
-	// from phase 2 and must still be retained from accumulated history.
+	// The phase-1 fillers newer than the evicted oldest key were omitted from
+	// phase 2 and must still be retained from accumulated history.
 	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(recentFillerKeyID), 0)
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(recentFillerPub),
-		"Expected the recent phase-1 uncorroborated filler to survive the retention cap")
+		"Expected the recent phase-1 filler to survive the retention cap")
+	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(middleFillerKeyID), 0)
+	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(middleFillerPub),
+		"Expected the middle phase-1 filler to survive the retention cap")
 
-	// Sanity-check that a newer uncorroborated filler from the 2,999-entry
+	// Sanity-check that a newer unbacked filler from the 2,999-entry
 	// phase-2 response was retained, so the empty result above is specifically
 	// evidence of quota eviction rather than a failed fetch.
-	newerFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_uncorroborated_0000")
+	newerFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_unbacked_0000")
 	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(newerFillerKeyID), 0)
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(oldVerifyKeys[newerFillerKeyID].Key),
-		fmt.Sprintf("Expected newer uncorroborated filler key %s to remain after the oldest filler was evicted", newerFillerKeyID))
+		fmt.Sprintf("Expected newer unbacked filler key %s to remain after the oldest filler was evicted", newerFillerKeyID))
 
 	mockKeyServer.mu.Lock()
 	reqCount := mockKeyServer.requestCount
 	mockKeyServer.mu.Unlock()
 	if reqCount == 0 {
-		t.Fatalf("Mock key server was not re-fetched in corroboration test — the ceiling path was not exercised")
+		t.Fatalf("Mock key server was not re-fetched in event-backed retention test — the ceiling path was not exercised")
 	}
 }
 
@@ -3620,6 +3679,127 @@ func testMSC4499KeyVerifyKeysCeiling(t *testing.T, deployment complement.Deploym
 
 // A future expired_ts is surprising but remains part of the origin-signed
 // payload. The notary must not edit the payload or invent sanity limits.
+// Retained retirement bounds use the greatest observed expired_ts, independent
+// of payload arrival order. Both keys have one T1-then-T2 and one T2-then-T1
+// history, and events between T1 and T2 must verify under either history.
+func testMSC4499KeyExpiredTsMaxOrderIndependent(t *testing.T) {
+	deployment := complement.Deploy(t, 1)
+	defer deployment.Destroy(t)
+
+	srv := federation.NewServer(t, deployment,
+		federation.HandleMakeSendJoinRequests(),
+		federation.HandleTransactionRequests(nil, nil),
+	)
+	cancel := srv.Listen()
+	defer cancel()
+	originName := srv.ServerName()
+
+	pubKeyActive, privKeyActive, err := ed25519.GenerateKey(rand.Reader)
+	must.NotError(t, "failed to generate active key", err)
+	pubKeyWidened, privKeyWidened, err := ed25519.GenerateKey(rand.Reader)
+	must.NotError(t, "failed to generate widened-expiry key", err)
+	pubKeyNarrowed, privKeyNarrowed, err := ed25519.GenerateKey(rand.Reader)
+	must.NotError(t, "failed to generate narrowed-expiry key", err)
+
+	keyIDActive := gomatrixserverlib.KeyID("ed25519:msc4499_expiry_active")
+	keyIDWidened := gomatrixserverlib.KeyID("ed25519:msc4499_expiry_widened")
+	keyIDNarrowed := gomatrixserverlib.KeyID("ed25519:msc4499_expiry_narrowed")
+	srv.KeyID = keyIDActive
+	srv.Priv = privKeyActive
+
+	mockKeyServer := &MockKeyServer{
+		serverName:    originName,
+		keyID:         keyIDActive,
+		privKey:       privKeyActive,
+		pubKey:        pubKeyActive,
+		verifyKeys:    map[gomatrixserverlib.KeyID]ed25519.PublicKey{keyIDActive: pubKeyActive},
+		oldVerifyKeys: map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{},
+		validUntil:    time.Now().Add(24 * time.Hour),
+	}
+	srv.Mux().Handle("/_matrix/key/v2/server", mockKeyServer).Methods("GET")
+	srv.Mux().Handle("/_matrix/key/v2/server/", mockKeyServer).Methods("GET")
+	srv.Mux().Handle("/_matrix/key/v2/server/{keyID}", mockKeyServer).Methods("GET")
+
+	alice := deployment.Register(t, "hs1", helpers.RegistrationOpts{})
+	ver := alice.GetDefaultRoomVersion(t)
+	charlie := srv.UserID("charlie")
+	serverRoom := srv.MustMakeRoom(t, ver, federation.InitialRoomEvents(ver, charlie))
+	roomAlias := srv.MakeAliasMapping("expiry_order_test", serverRoom.RoomID)
+	alice.MustJoinRoom(t, roomAlias, []spec.ServerName{originName})
+
+	eventAt := time.Now()
+	t1 := spec.AsTimestamp(eventAt.Add(-time.Hour))
+	t2 := spec.AsTimestamp(eventAt.Add(time.Hour))
+	retired := func(key ed25519.PublicKey, expiredTS spec.Timestamp) gomatrixserverlib.OldVerifyKey {
+		return gomatrixserverlib.OldVerifyKey{
+			VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(key)},
+			ExpiredTS: expiredTS,
+		}
+	}
+
+	// First payload: the widened key has T1 and the other key has T2.
+	mockKeyServer.mu.Lock()
+	mockKeyServer.oldVerifyKeys = map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{
+		keyIDWidened:  retired(pubKeyWidened, t1),
+		keyIDNarrowed: retired(pubKeyNarrowed, t2),
+	}
+	mockKeyServer.validUntil = time.Now().Add(48 * time.Hour)
+	mockKeyServer.mu.Unlock()
+	got := queryNotaryRaw(t, &http.Client{Timeout: 10 * time.Second, Transport: deployment.RoundTripper()}, "https://hs1", string(originName), string(keyIDWidened), time.Now().Add(25*time.Hour).UnixMilli())
+	if got != base64.RawStdEncoding.EncodeToString(pubKeyWidened) {
+		t.Fatalf("first retirement payload did not retain widened key: got %q", got)
+	}
+
+	// Second payload reverses the bounds: the widened key gets T2, while the
+	// other key gets T1. Its effective bound must still be max(T1, T2).
+	mockKeyServer.mu.Lock()
+	mockKeyServer.oldVerifyKeys = map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{
+		keyIDWidened:  retired(pubKeyWidened, t2),
+		keyIDNarrowed: retired(pubKeyNarrowed, t1),
+	}
+	mockKeyServer.validUntil = time.Now().Add(72 * time.Hour)
+	mockKeyServer.mu.Unlock()
+	got = queryNotaryRaw(t, &http.Client{Timeout: 10 * time.Second, Transport: deployment.RoundTripper()}, "https://hs1", string(originName), string(keyIDWidened), time.Now().Add(49*time.Hour).UnixMilli())
+	if got != base64.RawStdEncoding.EncodeToString(pubKeyWidened) {
+		t.Fatalf("second retirement payload did not retain widened key: got %q", got)
+	}
+
+	fedClient := federationClientWithSigningKey(deployment, originName, keyIDActive, privKeyActive)
+	sendEvent := func(keyID gomatrixserverlib.KeyID, key ed25519.PrivateKey, label string) {
+		t.Helper()
+		pdu := buildEventWithSigningKey(t, serverRoom, originName, keyID, key, eventAt, federation.Event{
+			Sender: charlie,
+			Type:   "m.room.message",
+			Content: map[string]interface{}{
+				"msgtype": "m.text",
+				"body":    label,
+			},
+		})
+		serverRoom.AddEvent(pdu)
+		ctx, cancelCtx := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelCtx()
+		response, err := fedClient.SendTransaction(ctx, gomatrixserverlib.Transaction{
+			TransactionID: gomatrixserverlib.TransactionID(fmt.Sprintf("msc4499-expiry-order-%s-%d", label, time.Now().UnixNano())),
+			Origin:        originName,
+			Destination:   "hs1",
+			PDUs:          []json.RawMessage{pdu.JSON()},
+		})
+		if err != nil {
+			t.Fatalf("homeserver could not verify %s signed between T1 and T2: %v", label, err)
+		}
+		eventID := string(pdu.EventID())
+		result, ok := response.PDUs[eventID]
+		if !ok {
+			t.Fatalf("homeserver returned no PDU result for %s (%s)", label, eventID)
+		}
+		if result.Error != "" {
+			t.Fatalf("homeserver rejected %s signed between T1 and T2 (%s): %s", label, eventID, result.Error)
+		}
+	}
+	sendEvent(keyIDWidened, privKeyWidened, "T1 then T2")
+	sendEvent(keyIDNarrowed, privKeyNarrowed, "T2 then T1")
+}
+
 func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
 	deployment := complement.Deploy(t, 1)
 	defer deployment.Destroy(t)
@@ -3629,7 +3809,10 @@ func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
 		Transport: deployment.RoundTripper(),
 	}
 
-	srv := federation.NewServer(t, deployment)
+	srv := federation.NewServer(t, deployment,
+		federation.HandleMakeSendJoinRequests(),
+		federation.HandleTransactionRequests(nil, nil),
+	)
 	cancel := srv.Listen()
 	defer cancel()
 
@@ -3640,10 +3823,12 @@ func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
 	must.NotError(t, "failed to generate key A", err)
 
 	// Key B: in old_verify_keys with a future expired_ts.
-	pubKeyB, _, err := ed25519.GenerateKey(rand.Reader)
+	pubKeyB, privKeyB, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate key B", err)
 
 	keyIDA := gomatrixserverlib.KeyID("ed25519:msc4499_sanity_a")
+	srv.KeyID = keyIDA
+	srv.Priv = privKeyA
 	keyIDB := gomatrixserverlib.KeyID("ed25519:msc4499_sanity_b")
 
 	// Future expired_ts: one year from now.
@@ -3671,6 +3856,13 @@ func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
 	srv.Mux().Handle("/_matrix/key/v2/server", mockKeyServer).Methods("GET")
 	srv.Mux().Handle("/_matrix/key/v2/server/", mockKeyServer).Methods("GET")
 	srv.Mux().Handle("/_matrix/key/v2/server/{keyID}", mockKeyServer).Methods("GET")
+
+	alice := deployment.Register(t, "hs1", helpers.RegistrationOpts{})
+	ver := alice.GetDefaultRoomVersion(t)
+	charlie := srv.UserID("charlie")
+	serverRoom := srv.MustMakeRoom(t, ver, federation.InitialRoomEvents(ver, charlie))
+	roomAlias := srv.MakeAliasMapping("expired_ts_sanity", serverRoom.RoomID)
+	alice.MustJoinRoom(t, roomAlias, []spec.ServerName{srv.ServerName()})
 
 	pubKeyABase64 := base64.RawStdEncoding.EncodeToString(pubKeyA)
 
@@ -3725,6 +3917,38 @@ func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
 		t.Fatalf("notary omitted or modified the origin-signed future-retirement entry for key B (response: %s)", respBytes)
 	}
 	t.Log("Key B and its future expired_ts were preserved in the origin-signed payload")
+
+	// A real PDU signed by the retired key must verify while its future
+	// expired_ts still covers the event timestamp.
+	pdu := buildEventWithSigningKey(t, serverRoom, spec.ServerName(originName), keyIDB, privKeyB, time.Now(), federation.Event{
+		Sender: charlie,
+		Type:   "m.room.message",
+		Content: map[string]interface{}{
+			"msgtype": "m.text",
+			"body":    "Signed by a retired key with a future expired_ts",
+		},
+	})
+	serverRoom.AddEvent(pdu)
+	pduClient := federationClientWithSigningKey(deployment, spec.ServerName(originName), keyIDA, privKeyA)
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCtx()
+	response, err := pduClient.SendTransaction(ctx, gomatrixserverlib.Transaction{
+		TransactionID: gomatrixserverlib.TransactionID(fmt.Sprintf("msc4499-future-expiry-%d", time.Now().UnixNano())),
+		Origin:        spec.ServerName(originName),
+		Destination:   "hs1",
+		PDUs:          []json.RawMessage{pdu.JSON()},
+	})
+	if err != nil {
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "homeserver could not verify a PDU signed by a retained key before its future expired_ts: %v", err)
+	}
+	eventID := string(pdu.EventID())
+	pduResult, ok := response.PDUs[eventID]
+	if !ok {
+		t.Fatalf("homeserver returned no PDU result for future-expiry event %s", eventID)
+	}
+	if pduResult.Error != "" {
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "homeserver rejected PDU %s signed by a retained key before its future expired_ts: %s", eventID, pduResult.Error)
+	}
 }
 
 // testMSC4499KeyAdminStartupGuardrails is an optional-implementation probe,
