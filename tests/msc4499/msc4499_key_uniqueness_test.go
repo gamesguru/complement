@@ -3284,15 +3284,21 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	if pduResult.Error != "" {
 		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "hs1 rejected event-backed PDU %s: %s", eventID, pduResult.Error)
 	}
-	time.Sleep(500 * time.Millisecond)
-	syncResp, _ := alice.MustSync(t, client.SyncReq{Since: since, TimeoutMillis: "0"})
-	events := syncResp.Get("rooms.join." + client.GjsonEscape(serverRoom.RoomID) + ".timeline.events").Array()
 	retained := false
-	for _, event := range events {
-		if event.Get("event_id").Str == eventID {
-			retained = true
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		syncResp, _ := alice.MustSync(t, client.SyncReq{Since: since, TimeoutMillis: "0"})
+		events := syncResp.Get("rooms.join." + client.GjsonEscape(serverRoom.RoomID) + ".timeline.events").Array()
+		for _, event := range events {
+			if event.Get("event_id").Str == eventID {
+				retained = true
+				break
+			}
+		}
+		if retained {
 			break
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	if !retained {
 		t.Fatalf("hs1 returned success but did not retain event-backed PDU %s", eventID)
