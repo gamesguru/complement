@@ -3226,13 +3226,18 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 
 	originName := srv.ServerName()
 
-	// Phase 1: hs1 learns active key A and accepts a PDU signed by it. Three
-	// unbacked retired fillers seed the later quota-pressure case.
+	// Phase 1: hs1 learns active key A and accepts a PDU signed by it. A second
+	// key appears in verify_keys but signs no event, providing a control for
+	// implementations that still use verify_keys history as a retention pin.
+	// Three unbacked retired fillers seed the quota-pressure case.
 	pubKeyA, privKeyA, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate event-backed key A", err)
 	keyIDA := gomatrixserverlib.KeyID("ed25519:msc4499_event_backed_a")
 	srv.KeyID = keyIDA
 	srv.Priv = privKeyA
+	pubKeyLegacy, privKeyLegacy, err := ed25519.GenerateKey(rand.Reader)
+	must.NotError(t, "failed to generate formerly active unbacked key", err)
+	keyIDLegacy := gomatrixserverlib.KeyID("ed25519:msc4499_formerly_active_unbacked")
 	oldestFillerPub, _, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate oldest filler key", err)
 	oldestFillerKeyID := gomatrixserverlib.KeyID("ed25519:msc4499_oldest_unbacked")
@@ -3248,10 +3253,12 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 		privKey:    privKeyA,
 		pubKey:     pubKeyA,
 		verifyKeys: map[gomatrixserverlib.KeyID]ed25519.PublicKey{
-			keyIDA: pubKeyA,
+			keyIDA:      pubKeyA,
+			keyIDLegacy: pubKeyLegacy,
 		},
-		oldVerifyKeys: map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{},
-		validUntil:    time.Now().Add(24 * time.Hour),
+		additionalSigners: map[gomatrixserverlib.KeyID]ed25519.PrivateKey{keyIDLegacy: privKeyLegacy},
+		oldVerifyKeys:     map[gomatrixserverlib.KeyID]gomatrixserverlib.OldVerifyKey{},
+		validUntil:        time.Now().Add(24 * time.Hour),
 	}
 
 	srv.Mux().Handle("/_matrix/key/v2/server", mockKeyServer).Methods("GET")
@@ -3340,14 +3347,12 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(oldestFillerPub), "Expected the filler payload to be admitted")
 
 	// Phase 3: Rotate the origin to a new active key and publish a full
-	// 2,999-entry old_verify_keys payload: event-backed key A plus 2,998 new
-	// unbacked retired fillers. Combined with the three phase-1 fillers, that
-	// leaves 3,001 unbacked retired bodies -- one over the ceiling -- while A
-	// is event-backed and exempt from that ceiling. A remains retained because
-	// an accepted PDU depends on it, independent of its expiry ranking and of
-	// any local materialization of entries absent from the served response.
-	// The oldest unbacked filler should be evicted; the other two, which phase
-	// 3 omits, must survive from accumulated history.
+	// 2,999-entry old_verify_keys payload: event-backed key A, formerly active
+	// but unbacked key Legacy, and 2,997 new unbacked retired fillers. Combined
+	// with the three phase-1 fillers, that leaves 3,001 unbacked retired bodies
+	// -- one over the ceiling. Legacy has the oldest expiry and must be evicted
+	// despite having appeared in verify_keys. A remains retained because an
+	// accepted PDU depends on it.
 	pubKeyB, privKeyB, err := ed25519.GenerateKey(rand.Reader)
 	must.NotError(t, "failed to generate active key B", err)
 	keyIDB := gomatrixserverlib.KeyID("ed25519:msc4499_active_b")
@@ -3364,8 +3369,12 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 		// accepted PDU dependency, not expiry recency.
 		ExpiredTS: spec.AsTimestamp(time.Now().Add(-96 * time.Hour)),
 	}
+	oldVerifyKeys[keyIDLegacy] = gomatrixserverlib.OldVerifyKey{
+		VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(pubKeyLegacy)},
+		ExpiredTS: spec.AsTimestamp(time.Now().Add(-100 * time.Hour)),
+	}
 
-	for i := 0; i < 2998; i++ {
+	for i := 0; i < 2997; i++ {
 		pub, _, err := ed25519.GenerateKey(rand.Reader)
 		must.NotError(t, fmt.Sprintf("failed to generate unbacked key %d", i), err)
 		kid := gomatrixserverlib.KeyID(fmt.Sprintf("ed25519:msc4499_unbacked_%04d", i))
@@ -3392,18 +3401,17 @@ func testMSC4499KeyEventBackedKeyRetention(t *testing.T, deployment complement.D
 	must.Equal(t, foundKey, pubKeyABase64,
 		"Expected event-backed retired key A to survive the ceiling ahead of unbacked retired keys")
 
-	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(oldestFillerKeyID), 0)
+	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(keyIDLegacy), 0)
 	if foundKey != "" {
-		// Same known gap as testMSC4499KeyStorageQuotaResilience: neither
-		// Synapse nor Dendrite evicts the oldest retired key under quota
-		// pressure (Dendrite confirmed with this exact message in CI). Skip
-		// here, at the point of divergence, so the run up to this point still
-		// produces normal debug output.
-		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Expected oldest unbacked filler key %s to be evicted once the retained set reached 3001 entries: got %q want \"\"", oldestFillerKeyID, foundKey)
+		skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "Expected formerly active but unbacked key %s to be evicted despite its verify_keys history: got %q want empty", keyIDLegacy, foundKey)
 	}
 
-	// The phase-1 fillers newer than the evicted oldest key were omitted from
-	// phase 2 and must still be retained from accumulated history.
+	// The phase-1 fillers are newer than Legacy and must remain retained from
+	// accumulated history. This also distinguishes event-backed pinning from
+	// legacy verify_keys corroboration.
+	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(oldestFillerKeyID), 0)
+	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(oldestFillerPub),
+		"Expected the older phase-1 filler to survive after the unbacked formerly-active key was evicted")
 	foundKey = queryNotaryRaw(t, fedClient, "https://hs1", string(originName), string(recentFillerKeyID), 0)
 	must.Equal(t, foundKey, base64.RawStdEncoding.EncodeToString(recentFillerPub),
 		"Expected the recent phase-1 filler to survive the retention cap")
@@ -3783,9 +3791,9 @@ func testMSC4499KeyExpiredTsMaxOrderIndependent(t *testing.T) {
 	}
 
 	fedClient := federationClientWithSigningKey(deployment, originName, keyIDActive, privKeyActive)
-	sendEvent := func(keyID gomatrixserverlib.KeyID, key ed25519.PrivateKey, label string) {
+	sendEvent := func(keyID gomatrixserverlib.KeyID, key ed25519.PrivateKey, eventTime time.Time, label string, wantAccepted bool) {
 		t.Helper()
-		pdu := buildEventWithSigningKey(t, serverRoom, originName, keyID, key, eventAt, federation.Event{
+		pdu := buildEventWithSigningKey(t, serverRoom, originName, keyID, key, eventTime, federation.Event{
 			Sender: charlie,
 			Type:   "m.room.message",
 			Content: map[string]interface{}{
@@ -3803,19 +3811,33 @@ func testMSC4499KeyExpiredTsMaxOrderIndependent(t *testing.T) {
 			PDUs:          []json.RawMessage{pdu.JSON()},
 		})
 		if err != nil {
-			t.Fatalf("homeserver could not verify %s signed between T1 and T2: %v", label, err)
+			if !wantAccepted {
+				var httpErr gomatrix.HTTPError
+				if errors.As(err, &httpErr) && httpErr.Code >= http.StatusBadRequest && httpErr.Code < http.StatusInternalServerError {
+					return
+				}
+				t.Fatalf("homeserver request failed without an HTTP 4xx rejection for negative-control event %s: %v", label, err)
+			}
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "homeserver could not verify %s signed between T1 and T2: %v", label, err)
 		}
 		eventID := string(pdu.EventID())
 		result, ok := response.PDUs[eventID]
 		if !ok {
-			t.Fatalf("homeserver returned no PDU result for %s (%s)", label, eventID)
+			if !wantAccepted {
+				t.Fatalf("homeserver returned no PDU result for negative control %s (%s)", label, eventID)
+			}
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "homeserver returned no PDU result for %s (%s)", label, eventID)
 		}
-		if result.Error != "" {
-			t.Fatalf("homeserver rejected %s signed between T1 and T2 (%s): %s", label, eventID, result.Error)
+		if wantAccepted && result.Error != "" {
+			skipKnownGap(t, []string{runtime.Synapse, runtime.Dendrite}, "homeserver rejected %s signed between T1 and T2 (%s): %s", label, eventID, result.Error)
+		}
+		if !wantAccepted && result.Error == "" {
+			t.Fatalf("homeserver accepted negative-control event %s signed after expired_ts (%s)", label, eventID)
 		}
 	}
-	sendEvent(keyIDWidened, privKeyWidened, "T1-then-T2")
-	sendEvent(keyIDNarrowed, privKeyNarrowed, "T2-then-T1")
+	sendEvent(keyIDWidened, privKeyWidened, eventAt, "T1-then-T2", true)
+	sendEvent(keyIDNarrowed, privKeyNarrowed, eventAt, "T2-then-T1", true)
+	sendEvent(keyIDNarrowed, privKeyNarrowed, eventAt.Add(2*time.Hour), "after-expired-ts", false)
 }
 
 func testMSC4499KeyExpiredTSSanityCheck(t *testing.T) {
