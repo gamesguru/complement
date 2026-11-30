@@ -726,7 +726,7 @@ func removeContainersByName(docker *client.Client, containerName string) {
 
 // waitForPorts waits until a homeserver container has NAT ports assigned (8008, 8448).
 func waitForPorts(ctx context.Context, docker *client.Client, containerID string, hsPortBindingIP string) (err error) {
-	// We need to hammer the inspect endpoint until the ports show up, they don't appear immediately.
+	// Port bindings don't appear immediately, so poll the inspect endpoint until they do.
 	inspectStartTime := time.Now()
 	for time.Since(inspectStartTime) < time.Second {
 		inspectResult, err := inspectContainer(ctx, docker, containerID)
@@ -742,6 +742,8 @@ func waitForPorts(ctx context.Context, docker *client.Client, containerID string
 			break
 		}
 
+		// Pause between attempts so concurrent deployments don't flood the Docker daemon.
+		time.Sleep(5 * time.Millisecond)
 	}
 	return nil
 }
