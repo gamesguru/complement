@@ -2874,10 +2874,20 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		) {
 			t.Helper()
 
-			mustQueryKeys(t, user, userID)
-
-			if len(userDevicesQueryChannel) == 0 {
-				t.Fatalf("%s's device list was cached when it should not be.", userID)
+			// Device list updates arrive asynchronously, so a single /keys/query
+			// can be answered from the cache before the update has been handled.
+			// Keep asking for a bounded time: the assertion is that a federation
+			// request follows the change, not that it follows the first poll.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				mustQueryKeys(t, user, userID)
+				if len(userDevicesQueryChannel) > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s's device list was cached when it should not be.", userID)
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 
 			// Empty the channel.
