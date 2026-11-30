@@ -67,12 +67,6 @@ func newCluster(t *testing.T, n int) *cluster {
 		c.users[i].MustJoinRoom(t, c.roomID, []spec.ServerName{hs1})
 	}
 	prober.MustJoinRoom(t, deployment, hs1, c.roomID, prober.UserID("prober"))
-	// hs1's roomserver stores the prober's join before its sync API serves it,
-	// so reading /messages here can miss that event. The digest reads the
-	// roomserver set directly, which would then be one event larger than the
-	// baseline forever. Wait until hs1's /sync shows the prober in the room.
-	c.users[0].MustSyncUntil(t, client.SyncReq{},
-		client.SyncJoinedTo(prober.UserID("prober"), c.roomID))
 	// Every join went through hs1, so its timeline is the complete baseline.
 	// Wait until all homeservers (and the prober's access) agree on it.
 	c.known = roomEventIDs(t, c.users[0], c.roomID)
