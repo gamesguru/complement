@@ -55,7 +55,15 @@ func TestLinkProxy(t *testing.T) {
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
-		must.Equal(t, proxy.CountStatus("hs1", "hs2", "/send/", 200), 0, "no /send reached hs2 while blocked")
+		// Only requests logged since the block: setting up the room may already
+		// have sent transactions from hs1 to hs2.
+		delivered := 0
+		for _, e := range proxy.Log()[blocked:] {
+			if e.Src == "hs1" && e.Dst == "hs2" && strings.Contains(e.Path, "/send/") && e.Status == 200 {
+				delivered++
+			}
+		}
+		must.Equal(t, delivered, 0, "no /send reached hs2 while blocked")
 
 		proxy.Set("hs1", "hs2", linkproxy.Allow)
 		// hs1 retries with backoff, so allow generous time.
