@@ -561,6 +561,25 @@ func deployImageOnce(
 		return stubDeployment, fmt.Errorf("failed to copy CA key to container: %s", err)
 	}
 
+	// Always logged once the container is started, in a fixed format, so CI can
+	// measure homeserver startup cost on both successful and failed deployments.
+	containerStartTime := time.Now()
+	iterCount := 0
+	deployResult := "error"
+	defer func() {
+		elapsed := time.Since(containerStartTime).Seconds()
+		if deployResult == "ok" {
+			log.Printf(
+				"%s: deploy-timing container=%s ready_after=%.2fs iterations=%d",
+				contextStr, containerID, elapsed, iterCount,
+			)
+			return
+		}
+		log.Printf(
+			"%s: deploy-timing container=%s result=error failed_after=%.2fs iterations=%d",
+			contextStr, containerID, elapsed, iterCount,
+		)
+	}()
 	_, err = docker.ContainerStart(ctx, containerID, client.ContainerStartOptions{})
 	if err != nil {
 		return stubDeployment, fmt.Errorf("ContainerStart: %s", err)
@@ -604,14 +623,11 @@ func deployImageOnce(
 	}
 
 	stopTime := time.Now().Add(cfg.SpawnHSTimeout)
-	iterCount, err := waitForContainer(ctx, docker, d, stopTime)
+	iterCount, err = waitForContainer(ctx, docker, d, stopTime)
 	if err != nil {
 		return d, fmt.Errorf("%s: failed to check server is up. %w", contextStr, err)
-	} else {
-		if cfg.DebugLoggingEnabled {
-			log.Printf("%s: Server is responding after %d iterations", contextStr, iterCount)
-		}
 	}
+	deployResult = "ok"
 	return d, nil
 }
 
@@ -710,7 +726,7 @@ func removeContainersByName(docker *client.Client, containerName string) {
 
 // waitForPorts waits until a homeserver container has NAT ports assigned (8008, 8448).
 func waitForPorts(ctx context.Context, docker *client.Client, containerID string, hsPortBindingIP string) (err error) {
-	// We need to hammer the inspect endpoint until the ports show up, they don't appear immediately.
+	// Port bindings don't appear immediately, so poll the inspect endpoint until they do.
 	inspectStartTime := time.Now()
 	for time.Since(inspectStartTime) < time.Second {
 		inspectResult, err := inspectContainer(ctx, docker, containerID)
@@ -726,6 +742,8 @@ func waitForPorts(ctx context.Context, docker *client.Client, containerID string
 			break
 		}
 
+		// Pause between attempts so concurrent deployments don't flood the Docker daemon.
+		time.Sleep(5 * time.Millisecond)
 	}
 	return nil
 }
