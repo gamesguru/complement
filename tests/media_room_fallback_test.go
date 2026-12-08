@@ -64,7 +64,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strings"
@@ -140,7 +142,7 @@ func TestRoomMediaFallbackPrefersOriginOverCachedPeer(t *testing.T) {
 	mxc := fmt.Sprintf("mxc://%s/%s", origin.ServerName(), mediaID)
 
 	roomID := requester.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	peer.MustJoinRoom(t, roomID, nil)
+	peer.MustJoinRoom(t, roomID, roomMediaFallbackVia(t, deployment, "hs1"))
 	requester.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(peer.UserID, roomID))
 	requester.SendEventSynced(t, roomID, b.Event{
 		Type: "m.room.message",
@@ -250,7 +252,7 @@ func TestRoomMediaFallbackIgnoresPeerOutsideRoom(t *testing.T) {
 	charlie := deployment.Register(t, "hs3", helpers.RegistrationOpts{LocalpartSuffix: "requester"})
 
 	mediaRoomID := alice.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	charlie.MustJoinRoom(t, mediaRoomID, nil)
+	charlie.MustJoinRoom(t, mediaRoomID, roomMediaFallbackVia(t, deployment, "hs1"))
 	charlie.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(charlie.UserID, mediaRoomID))
 
 	mxc := alice.UploadContent(t, data.MatrixPng, "fallback.png", "image/png")
@@ -266,7 +268,7 @@ func TestRoomMediaFallbackIgnoresPeerOutsideRoom(t *testing.T) {
 
 	// Give hs3 a reason to know hs2 without putting hs2 in mediaRoom.
 	sideRoomID := bob.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	charlie.MustJoinRoom(t, sideRoomID, nil)
+	charlie.MustJoinRoom(t, sideRoomID, roomMediaFallbackVia(t, deployment, "hs2"))
 	charlie.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(bob.UserID, sideRoomID))
 
 	// hs2 caches the bytes directly. It is allowed to do this even though it is
@@ -312,11 +314,11 @@ func TestRoomMediaFallbackRequiresRoomReference(t *testing.T) {
 
 	// hs3 knows both hs1 and hs2 through unrelated rooms...
 	roomWithOrigin := alice.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	charlie.MustJoinRoom(t, roomWithOrigin, nil)
+	charlie.MustJoinRoom(t, roomWithOrigin, roomMediaFallbackVia(t, deployment, "hs1"))
 	charlie.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(charlie.UserID, roomWithOrigin))
 
 	roomWithPeer := bob.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	charlie.MustJoinRoom(t, roomWithPeer, nil)
+	charlie.MustJoinRoom(t, roomWithPeer, roomMediaFallbackVia(t, deployment, "hs2"))
 	charlie.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(bob.UserID, roomWithPeer))
 
 	// ...but the media is never sent into any of them.
@@ -345,7 +347,7 @@ func TestRoomMediaFallbackIgnoresReferenceInInvisibleRoom(t *testing.T) {
 	charlie := deployment.Register(t, "hs3", helpers.RegistrationOpts{LocalpartSuffix: "requester"})
 
 	privateRoomID := alice.MustCreateRoom(t, map[string]interface{}{"preset": "private_chat", "invite": []string{bob.UserID}})
-	bob.MustJoinRoom(t, privateRoomID, nil)
+	bob.MustJoinRoom(t, privateRoomID, roomMediaFallbackVia(t, deployment, "hs1"))
 	bob.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(bob.UserID, privateRoomID))
 
 	mxc := alice.UploadContent(t, data.MatrixPng, "private.png", "image/png")
@@ -356,10 +358,10 @@ func TestRoomMediaFallbackIgnoresReferenceInInvisibleRoom(t *testing.T) {
 	bob.MustSyncUntil(t, client.SyncReq{}, client.SyncTimelineHasEventID(privateRoomID, eventID))
 
 	roomWithOrigin := alice.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	charlie.MustJoinRoom(t, roomWithOrigin, nil)
+	charlie.MustJoinRoom(t, roomWithOrigin, roomMediaFallbackVia(t, deployment, "hs1"))
 	charlie.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(charlie.UserID, roomWithOrigin))
 	roomWithPeer := bob.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
-	charlie.MustJoinRoom(t, roomWithPeer, nil)
+	charlie.MustJoinRoom(t, roomWithPeer, roomMediaFallbackVia(t, deployment, "hs2"))
 	charlie.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(bob.UserID, roomWithPeer))
 
 	primeRoomMediaFallbackPeer(t, bob, mxc)
@@ -424,9 +426,9 @@ func newRoomMediaFallbackFixture(t *testing.T, numPeers int) *roomMediaFallbackF
 
 	roomID := origin.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
 	for _, peer := range peers {
-		peer.MustJoinRoom(t, roomID, nil)
+		peer.MustJoinRoom(t, roomID, roomMediaFallbackVia(t, deployment, "hs1"))
 	}
-	requester.MustJoinRoom(t, roomID, nil)
+	requester.MustJoinRoom(t, roomID, roomMediaFallbackVia(t, deployment, "hs1"))
 
 	// The requester's server must know every peer is joined before the origin
 	// goes away, otherwise the candidate set is empty for reasons unrelated to
@@ -545,25 +547,54 @@ func newRoomMediaFallbackFakeOrigin(
 	// behaviour under test.
 	s.UnexpectedRequestsAreErrors = false
 
-	serve := func(w http.ResponseWriter, origin spec.ServerName) {
+	serve := func(w http.ResponseWriter, origin spec.ServerName, multipartResponse bool) {
 		s.mu.Lock()
 		s.requests++
 		respond := s.respond
 		s.mu.Unlock()
 
 		status, contentType, body := respond(origin)
+		disposition := `inline; filename="fallback.png"`
+
+		if status < 200 || status >= 300 {
+			if contentType != "" {
+				w.Header().Set("Content-Type", contentType)
+			}
+			w.WriteHeader(status)
+			return
+		}
+
+		if multipartResponse {
+			// Dendrite's authenticated federation media client expects a
+			// multipart/mixed response: a JSON part then the media part.
+			mw := multipart.NewWriter(w)
+			w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
+			w.WriteHeader(status)
+			jsonPart, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/json"}})
+			if err == nil {
+				_, _ = jsonPart.Write([]byte("{}"))
+				mediaPart, err := mw.CreatePart(textproto.MIMEHeader{
+					"Content-Type":        {contentType},
+					"Content-Disposition": {disposition},
+				})
+				if err == nil {
+					_, _ = mediaPart.Write(body)
+				}
+			}
+			_ = mw.Close()
+			return
+		}
+
 		if contentType != "" {
 			w.Header().Set("Content-Type", contentType)
 		}
-		w.Header().Set("Content-Disposition", `inline; filename="fallback.png"`)
+		w.Header().Set("Content-Disposition", disposition)
 		w.WriteHeader(status)
-		if status >= 200 && status < 300 {
-			_, _ = w.Write(body)
-		}
+		_, _ = w.Write(body)
 	}
 
 	s.Mux().HandleFunc("/_matrix/federation/v1/media/download/{mediaID}", func(w http.ResponseWriter, r *http.Request) {
-		serve(w, federationRequestOrigin(r))
+		serve(w, federationRequestOrigin(r), true)
 	})
 	for _, prefix := range []string{
 		"/_matrix/media/r0/download/",
@@ -573,7 +604,7 @@ func newRoomMediaFallbackFakeOrigin(
 		"/_matrix/client/v3/media/download/",
 	} {
 		s.Mux().HandleFunc(prefix+"{origin}/{mediaID}", func(w http.ResponseWriter, r *http.Request) {
-			serve(w, spec.ServerName(mux.Vars(r)["origin"]))
+			serve(w, spec.ServerName(mux.Vars(r)["origin"]), false)
 		})
 	}
 
@@ -616,4 +647,11 @@ func federationRequestOrigin(req *http.Request) spec.ServerName {
 		return ""
 	}
 	return spec.ServerName(auth[start : start+end])
+}
+
+// roomMediaFallbackVia names the server hosting a room, which a joiner needs
+// because a homeserver cannot join a remote room by ID alone.
+func roomMediaFallbackVia(t *testing.T, deployment complement.Deployment, hs string) []spec.ServerName {
+	t.Helper()
+	return []spec.ServerName{deployment.GetFullyQualifiedHomeserverName(t, hs)}
 }
