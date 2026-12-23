@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +38,39 @@ import (
 	"github.com/matrix-org/complement/match"
 	"github.com/matrix-org/complement/must"
 )
+
+// deviceListRequests counts the device list requests a complement homeserver
+// has received for each user.
+//
+// It is a counter rather than a channel so that recording a request can never
+// block the response to it: the homeserver under test may request device lists
+// at any time, including from a periodic retry, and may be holding up a client
+// request until it gets an answer.
+type deviceListRequests struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func newDeviceListRequests() *deviceListRequests {
+	return &deviceListRequests{counts: make(map[string]int)}
+}
+
+// Record notes that a device list request for `userID` has arrived.
+func (r *deviceListRequests) Record(userID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.counts[userID]++
+}
+
+// Take returns the number of device list requests for `userID` that have arrived
+// since the previous call to `Take` for that user.
+func (r *deviceListRequests) Take(userID string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := r.counts[userID]
+	delete(r.counts, userID)
+	return count
+}
 
 type server struct {
 	*federation.Server
@@ -2702,13 +2736,13 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 	t.Run("Device list tracking", func(t *testing.T) {
 		// setupDeviceListCachingTest sets up a complement homeserver.
 		// A room is created on the complement server, containing only local users.
-		// Returns a channel for device list requests arriving at the complement homeserver, which
+		// Returns a record of device list requests arriving at the complement homeserver, which
 		// can be used with `mustQueryKeysWithFederationRequest` and
 		// `mustQueryKeysWithoutFederationRequest`.
 		setupDeviceListCachingTest := func(
 			t *testing.T, deployment complement.Deployment, aliceLocalpart string,
 		) (
-			alice *client.CSAPI, server *server, userDevicesQueryChannel chan string,
+			alice *client.CSAPI, server *server, userDevicesRequests *deviceListRequests,
 			room *federation.ServerRoom, sendDeviceListUpdate func(string), cleanup func(),
 		) {
 			alice = deployment.Register(t, "hs1", helpers.RegistrationOpts{
@@ -2716,7 +2750,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 				Password:        "secret",
 			})
 
-			userDevicesQueryChannel = make(chan string, 1)
+			userDevicesRequests = newDeviceListRequests()
 
 			makeRespUserDeviceKeys := func(
 				userID string, deviceID string,
@@ -2750,7 +2784,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 							userID := vars["userID"]
 							deviceID := fmt.Sprintf("%s_device", userID)
 
-							userDevicesQueryChannel <- userID
+							userDevicesRequests.Record(userID)
 
 							// Make up a device list for the user.
 							responseBytes, _ := json.Marshal(fclient.RespUserDevices{
@@ -2789,7 +2823,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 							// Make up keys for every device requested.
 							deviceKeys := make(map[string]map[string]fclient.DeviceKeys)
 							for userID := range queryKeysRequest.DeviceKeys {
-								userDevicesQueryChannel <- userID
+								userDevicesRequests.Record(userID)
 
 								deviceID := fmt.Sprintf("%s_device", userID)
 								deviceKeys[userID] = map[string]fclient.DeviceKeys{
@@ -2844,11 +2878,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 				})
 			}
 
-			cleanup = func() {
-				cancel()
-				close(userDevicesQueryChannel)
-			}
-			return alice, server, userDevicesQueryChannel, room, sendDeviceListUpdate, cleanup
+			return alice, server, userDevicesRequests, room, sendDeviceListUpdate, cancel
 		}
 
 		// mustQueryKeys makes a /keys/query request to the homeserver under test.
@@ -2865,12 +2895,12 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		}
 
 		// mustQueryKeysWithFederationRequest makes a /keys/query request to the homeserver under
-		// test and checks that the complement homeserver has received a device list request since
-		// the previous call to `mustQueryKeysWithFederationRequest` or
-		// `mustQueryKeysWithoutFederationRequest`.
-		// Accepts the channel for device list requests returned by `setupDeviceListCachingTest`.
+		// test and checks that the complement homeserver has received a device list request for
+		// that user since the previous call to `mustQueryKeysWithFederationRequest` or
+		// `mustQueryKeysWithoutFederationRequest` for them.
+		// Accepts the record of device list requests returned by `setupDeviceListCachingTest`.
 		mustQueryKeysWithFederationRequest := func(
-			t *testing.T, user *client.CSAPI, userDevicesQueryChannel chan string, userID string,
+			t *testing.T, user *client.CSAPI, userDevicesRequests *deviceListRequests, userID string,
 		) {
 			t.Helper()
 
@@ -2878,43 +2908,37 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// can be answered from the cache before the update has been handled.
 			// Keep asking for a bounded time: the assertion is that a federation
 			// request follows the change, not that it follows the first poll.
+			//
+			// Do not discard earlier requests first: a device list update makes the
+			// homeserver request the list straight away, so the expected request may
+			// already have arrived before this function is called.
 			deadline := time.Now().Add(5 * time.Second)
 			for {
 				mustQueryKeys(t, user, userID)
-				if len(userDevicesQueryChannel) > 0 {
-					break
+				if userDevicesRequests.Take(userID) > 0 {
+					return
 				}
 				if time.Now().After(deadline) {
 					t.Fatalf("%s's device list was cached when it should not be.", userID)
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
-
-			// Empty the channel.
-			for len(userDevicesQueryChannel) > 0 {
-				<-userDevicesQueryChannel
-			}
 		}
 
 		// mustQueryKeysWithoutFederationRequest makes a /keys/query request to the homeserver under
 		// test and checks that the complement homeserver has not received a device list request
-		// since the previous call to `mustQueryKeysWithFederationRequest` or
-		// `mustQueryKeysWithoutFederationRequest`.
-		// Accepts the channel for device list requests returned by `setupDeviceListCachingTest`.
+		// for that user since the previous call to `mustQueryKeysWithFederationRequest` or
+		// `mustQueryKeysWithoutFederationRequest` for them.
+		// Accepts the record of device list requests returned by `setupDeviceListCachingTest`.
 		mustQueryKeysWithoutFederationRequest := func(
-			t *testing.T, user *client.CSAPI, userDevicesQueryChannel chan string, userID string,
+			t *testing.T, user *client.CSAPI, userDevicesRequests *deviceListRequests, userID string,
 		) {
 			t.Helper()
 
 			mustQueryKeys(t, user, userID)
 
-			if len(userDevicesQueryChannel) > 0 {
+			if userDevicesRequests.Take(userID) > 0 {
 				t.Fatalf("%s's device list was not cached when it should have been.", userID)
-			}
-
-			// Empty the channel.
-			for len(userDevicesQueryChannel) > 0 {
-				<-userDevicesQueryChannel
 			}
 		}
 
@@ -2981,7 +3005,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		//  * device list updates received while the room has partial state are sent to clients once
 		//    fully joined.
 		t.Run("Device list tracking for pre-existing members in partial state room", func(t *testing.T) {
-			alice, server, userDevicesChannel, room, sendDeviceListUpdate, cleanup := setupDeviceListCachingTest(t, deployment, "t30alice")
+			alice, server, userDevicesRequests, room, sendDeviceListUpdate, cleanup := setupDeviceListCachingTest(t, deployment, "t30alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -2990,10 +3014,10 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			psjResult := beginPartialStateJoin(t, server, room, alice)
 
 			// @charlie and @derek's device list ought to not be cached.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("charlie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("derek"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("charlie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("derek"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("charlie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("derek"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("charlie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("derek"))
 
 			// @charlie sends a message.
 			// Depending on the homeserver implementation, @t30alice:hs1 may be told that @charlie's devices are being tracked.
@@ -3019,12 +3043,12 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("charlie"))
 
 			// Cache @charlie and @derek's device lists.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("charlie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("derek"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("charlie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("derek"))
 
 			// @charlie and @derek's device lists ought to be cached now.
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("charlie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("derek"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("charlie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("derek"))
 		})
 
 		// test device list tracking when a pre-existing member in a room with partial state joins
@@ -3072,7 +3096,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		// test device list tracking for users that join after the local homeserver.
 		// It is expected that device list tracking works as normal for such users.
 		t.Run("Device list tracked for new members in partial state room", func(t *testing.T) {
-			alice, server, userDevicesChannel, room, sendDeviceListUpdate, cleanup := setupDeviceListCachingTest(t, deployment, "t32alice")
+			alice, server, userDevicesRequests, room, sendDeviceListUpdate, cleanup := setupDeviceListCachingTest(t, deployment, "t32alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3095,24 +3119,24 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// second federation request. This proves that hs1 has cached the
 			// response from the first step.
 			syncToken = mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// @elsie updates their device list.
 			// @t32alice:hs1 ought to be notified.
 			sendDeviceListUpdate("elsie")
 			mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 			// Again, hs1 should have cached @elsie's device list.
 			// hs1 should not require a second federation request if Alice rerequests @elsie's keys.
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// Finish the partial state join.
 			psjResult.FinishStateRequest()
 			awaitPartialStateJoinCompletion(t, room, alice)
 
 			// @elsie's device list ought to still be cached.
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// test that device lists stop being tracked when a user leaves before the partial state
@@ -3120,7 +3144,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		// Similar to the previous test, except @elsie leaves before the partial state join
 		// completes.
 		t.Run("Device list no longer tracked when new member leaves partial state room", func(t *testing.T) {
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t33alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t33alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3143,8 +3167,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// second federation request. This proves that hs1 has cached the
 			// response from the first step.
 			syncToken = mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// @elsie leaves the room.
 			leaveEvent := createLeaveEvent(t, server, room, server.UserID("elsie"))
@@ -3155,7 +3179,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// hs1 should no longer be tracking elsie's device list; subsequent
 			// key requests from alice require a federation request.
 			mustSyncUntilDeviceListsHas(t, alice, syncToken, "left", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// test that device lists stop being tracked when leaving a partial state room before the
@@ -3164,7 +3188,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			runtime.SkipIf(t, runtime.Synapse)
 			// Skipped until https://github.com/matrix-org/synapse/issues/12802 has been addressed.
 
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t34alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t34alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3187,8 +3211,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// second federation request. This proves that hs1 has cached the
 			// response from the first step.
 			syncToken = mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// alice aborts her join before the resync completes. The homeserver
 			// must federate her leave to the server it joined through.
@@ -3198,7 +3222,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// hs1 should no longer be tracking elsie's device list; subsequent
 			// key requests from alice require a federation request.
 			mustSyncUntilDeviceListsHas(t, alice, syncToken, "left", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// test that device lists stop being tracked when leaving a partial state room due to
@@ -3207,7 +3231,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			runtime.SkipIf(t, runtime.Synapse)
 			// Skipped until https://github.com/matrix-org/synapse/issues/13000 has been addressed.
 
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t35alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t35alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3230,8 +3254,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// second federation request. This proves that hs1 has cached the
 			// response from the first step.
 			syncToken = mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// Every server in the room fails to give usable state, so after
 			// partial_state_resync_give_up_after the homeserver abandons the join:
@@ -3243,7 +3267,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// hs1 should no longer be tracking elsie's device list; subsequent
 			// key requests from alice require a federation request.
 			mustSyncUntilDeviceListsHas(t, alice, syncToken, "left", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// setupUserIncorrectlyInRoom tricks the homeserver under test into thinking that @elsie is
@@ -3350,7 +3374,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		// test that device lists stop being tracked when it is discovered that a remote user is not
 		// in a room once a partial state join completes.
 		t.Run("Device list no longer tracked for user incorrectly believed to be in room", func(t *testing.T) {
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t36alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t36alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3363,8 +3387,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// @elsie is now incorrectly believed to be in the room.
 
 			// The homeserver under test incorrectly thinks it is subscribed to @elsie's device list updates.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// Finish the partial state join.
 			// The homeserver under test will discover that @elsie was actually not in the room.
@@ -3374,7 +3398,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// @elsie's device list ought to no longer be cached.
 			// `device_lists.left` is not working yet: https://github.com/matrix-org/synapse/issues/13886
 			// mustSyncUntilDeviceListsHas(t, alice, syncToken, "left", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// test that cached device lists are flushed when it is discovered that a remote user was
@@ -3383,7 +3407,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			runtime.SkipIf(t, runtime.Synapse)
 			// Tracked in https://github.com/matrix-org/synapse/issues/13887.
 
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t37alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t37alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3396,8 +3420,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// @elsie is now incorrectly believed to be in the room.
 
 			// The homeserver under test incorrectly thinks it is subscribed to @elsie's device list updates.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// @elsie rejoins the room.
 			joinEvent := createJoinEvent(t, server, room, server.UserID("elsie"))
@@ -3406,7 +3430,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			awaitEventViaSync(t, alice, room.RoomID, joinEvent.EventID(), syncToken)
 
 			// @elsie's device list is still cached.
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// Finish the partial state join.
 			// The homeserver under test will discover that there was a period where @elsie was
@@ -3415,7 +3439,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			awaitPartialStateJoinCompletion(t, room, alice)
 
 			// @elsie's device list ought to have been flushed from the cache.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// test that device lists stop being tracked when it is discovered that a remote user is not
@@ -3424,7 +3448,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 		// completes, so that their device list is being tracked again at the time we test the
 		// device list cache.
 		t.Run("Device list tracking for user incorrectly believed to be in room when they rejoin after partial state join completes", func(t *testing.T) {
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t38alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t38alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3437,8 +3461,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// @elsie is now incorrectly believed to be in the room.
 
 			// The homeserver under test incorrectly thinks it is subscribed to @elsie's device list updates.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// Finish the partial state join.
 			// The homeserver under test will discover that @elsie was actually not in the room.
@@ -3454,7 +3478,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			awaitEventViaSync(t, alice, room.RoomID, joinEvent.EventID(), syncToken)
 
 			// @elsie's device list ought to have been flushed from the cache.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 
 		// test that cached device lists are flushed when it is discovered that a remote user did
@@ -3463,7 +3487,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			runtime.SkipIf(t, runtime.Synapse)
 			// Tracked in https://github.com/matrix-org/synapse/issues/13887.
 
-			alice, server, userDevicesChannel, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t39alice")
+			alice, server, userDevicesRequests, room, _, cleanup := setupDeviceListCachingTest(t, deployment, "t39alice")
 			defer cleanup()
 
 			// The room starts with @charlie and @derek in it.
@@ -3476,8 +3500,8 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			// @elsie is now incorrectly believed to be in the room.
 
 			// The homeserver under test incorrectly thinks it is subscribed to @elsie's device list updates.
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// @t39alice:hs1 creates a public room.
 			otherRoomID := alice.MustCreateRoom(t, map[string]interface{}{"preset": "public_chat"})
@@ -3494,7 +3518,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 			)
 
 			// The cache device list for @elsie is stale, but the homeserver does not know that yet.
-			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithoutFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 
 			// Finish the partial state join.
 			// The homeserver under test will discover that @elsie was actually not in the room, and
@@ -3504,7 +3528,7 @@ func TestPartialStateJoin(t *testing.T) { //nolint:gocyclo // integration test c
 
 			// @elsie's device list ought to be evicted from the cache.
 			mustSyncUntilDeviceListsHas(t, alice, syncToken, "changed", server.UserID("elsie"))
-			mustQueryKeysWithFederationRequest(t, alice, userDevicesChannel, server.UserID("elsie"))
+			mustQueryKeysWithFederationRequest(t, alice, userDevicesRequests, server.UserID("elsie"))
 		})
 	})
 
