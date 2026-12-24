@@ -688,6 +688,7 @@ func TestMSC4499Key(t *testing.T) {
 	// Keep the transport/PDU signature separation exercised by the
 	// historical-verification cases visible in the MSC4499 test run.
 	t.Run("FederationRequestAuthentication", testFederationRequestAuthenticationKeyScope)
+	t.Run("LivePayloadSelection", testMSC4499KeyLivePayloadSelection)
 
 	// Validation: a single payload's structure gets rejected wholesale —
 	// duplicate/colliding JSON keys, or a per-response ceiling breach — before
@@ -709,10 +710,12 @@ func TestMSC4499Key(t *testing.T) {
 		})
 
 		t.Run("§4", func(t *testing.T) {
+			t.Run("Base64Spellings", testMSC4499KeyBase64Spellings)
 			t.Run("DeepDuplicateJSONKeyRejection", testMSC4499KeyDeepDuplicateJSONKeyRejection)
 			t.Run("DuplicateJSONKeyRejection", testMSC4499KeyDuplicateJSONKeyRejection)
 			t.Run("IdenticalCrossMapIsLegal", testMSC4499KeyIdenticalCrossMapIsLegal)
 			t.Run("IntraPayloadRejection", testMSC4499KeyIntraPayloadRejection)
+			t.Run("MalformedPayloadInNotaryResponse", testMSC4499KeyMalformedPayloadInNotaryResponse)
 		})
 	})
 
@@ -756,6 +759,7 @@ func TestMSC4499Key(t *testing.T) {
 			t.Run("LostKeyPublicationHistoricalVerification", testMSC4499KeyLostKeyPublicationHistoricalVerification)
 		})
 		t.Run("§8", func(t *testing.T) {
+			t.Run("ExactTimestampBoundaries", testMSC4499KeyExactTimestampBoundaries)
 			t.Run("ExpiredTsMaxOrderIndependent", testMSC4499KeyExpiredTsMaxOrderIndependent)
 			t.Run("ExpiredTsSanityCheck", testMSC4499KeyExpiredTSSanityCheck)
 			t.Run("HistoricalEventVerification", testMSC4499KeyHistoricalEventVerification)
