@@ -131,6 +131,9 @@ func TestSync(t *testing.T) {
 			t.Parallel()
 			roomID := alice.MustCreateRoom(t, map[string]interface{}{})
 			alice.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(alice.UserID, roomID))
+			// The join can come down /sync before the rest of the new room's events, so
+			// wait for something sent after all of them.
+			sendMessages(t, alice, roomID, "after creation", 1)
 			res, nextBatch := alice.MustSync(t, client.SyncReq{Filter: filterID})
 			// check all required fields exist
 			checkJoinFieldsExist(t, res, roomID)
@@ -156,6 +159,9 @@ func TestSync(t *testing.T) {
 			_, nextBatch := alice.MustSync(t, client.SyncReq{Filter: filterID})
 			roomID := alice.MustCreateRoom(t, map[string]interface{}{})
 			alice.MustSyncUntil(t, client.SyncReq{}, client.SyncJoinedTo(alice.UserID, roomID))
+			// The join can come down /sync before the rest of the new room's events, so
+			// wait for something sent after all of them.
+			sendMessages(t, alice, roomID, "after creation", 1)
 			res, nextBatch := alice.MustSync(t, client.SyncReq{Filter: filterID, Since: nextBatch})
 			checkJoinFieldsExist(t, res, roomID)
 			res, _ = alice.MustSync(t, client.SyncReq{Filter: filterID, Since: nextBatch})
