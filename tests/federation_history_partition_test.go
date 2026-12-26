@@ -20,6 +20,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/matrix-org/complement"
+	"github.com/matrix-org/complement/b"
 	"github.com/matrix-org/complement/client"
 	"github.com/matrix-org/complement/ct"
 	"github.com/matrix-org/complement/federation"
@@ -68,6 +69,9 @@ type realRoom struct {
 	mu   sync.Mutex
 	all  map[string]gomatrixserverlib.PDU
 	lost map[string]bool
+	// stateBefore is the state before an event, by event ID, where it is not the
+	// room's current state.
+	stateBefore map[string][]gomatrixserverlib.PDU
 
 	gmeLimits     []int
 	gmeHandlerDur []time.Duration // handler time per /get_missing_events (diagnostic)
@@ -114,6 +118,7 @@ func newRealRoom(t *testing.T, deployment complement.Deployment, joinBeforeBuild
 		tb:               t,
 		all:              map[string]gomatrixserverlib.PDU{},
 		lost:             map[string]bool{},
+		stateBefore:      map[string][]gomatrixserverlib.PDU{},
 	}
 	for _, ev := range f.room.Timeline {
 		rr.all[ev.EventID()] = ev
@@ -163,6 +168,21 @@ func (rr *realRoom) remoteJoin(t *testing.T, localpart string) gomatrixserverlib
 	rr.mu.Unlock()
 	rr.room.AddEvent(ev)
 	return ev
+}
+
+// setHistoryVisibility changes who may read the messages sent after it.
+func (rr *realRoom) setHistoryVisibility(t *testing.T, visibility string) {
+	t.Helper()
+	ev := rr.srv.MustCreateEvent(t, rr.room, federation.Event{
+		Sender:   rr.charlie,
+		Type:     "m.room.history_visibility",
+		StateKey: b.Ptr(""),
+		Content:  map[string]interface{}{"history_visibility": visibility},
+	})
+	rr.mu.Lock()
+	rr.all[ev.EventID()] = ev
+	rr.mu.Unlock()
+	rr.room.AddEvent(ev)
 }
 
 func (rr *realRoom) register() {
@@ -248,10 +268,10 @@ func (rr *realRoom) handleBackfill(fr *fclient.FederationRequest, _ map[string]s
 	return rr.txn(out)
 }
 
-// handleStateIDs returns the room's current state for any event that can be
-// served. No state event is replaced after the first of the tests' state
-// events, so the current state is a faithful state at every event that matters.
-// It refuses events that are lost.
+// handleStateIDs returns the state before an event that can be served: the one in
+// stateBefore, or else the room's current state. Most tests replace no state
+// event, so the current state is a faithful state at every event that matters;
+// those which do must set stateBefore. It refuses events that are lost.
 func (rr *realRoom) handleStateIDs(fr *fclient.FederationRequest, _ map[string]string) util.JSONResponse {
 	req, err := fr.HTTPRequest()
 	if err != nil {
@@ -261,11 +281,14 @@ func (rr *realRoom) handleStateIDs(fr *fclient.FederationRequest, _ map[string]s
 	rr.mu.Lock()
 	rr.stateIDsFor = append(rr.stateIDsFor, eventID)
 	lost := rr.lost[eventID]
+	state, known := rr.stateBefore[eventID]
 	rr.mu.Unlock()
 	if lost {
 		return notFound()
 	}
-	state := rr.room.AllCurrentState()
+	if !known {
+		state = rr.room.AllCurrentState()
+	}
 	return util.JSONResponse{Code: 200, JSON: map[string][]string{
 		"pdu_ids":        asEventIDs(state),
 		"auth_chain_ids": asEventIDs(rr.room.AuthChainForEvents(state)),

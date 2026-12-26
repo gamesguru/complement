@@ -35,18 +35,24 @@ import (
 // should have filled).
 func backwardPage(t *testing.T, c *client.CSAPI, roomID, from string, limit int) (ids []string, end string, stillFetching bool) {
 	t.Helper()
+	q := url.Values{}
+	q.Set("dir", "b")
+	q.Set("from", from)
+	q.Set("limit", fmt.Sprint(limit))
+	return messagesPage(t, c, roomID, q)
+}
+
+// messagesPage is backwardPage for any /messages query.
+func messagesPage(t *testing.T, c *client.CSAPI, roomID string, q url.Values) (ids []string, end string, stillFetching bool) {
+	t.Helper()
 	for attempt := 0; attempt < 40; attempt++ {
-		q := url.Values{}
-		q.Set("dir", "b")
-		q.Set("from", from)
-		q.Set("limit", fmt.Sprint(limit))
 		res := c.Do(t, "GET", []string{"_matrix", "client", "v3", "rooms", roomID, "messages"}, client.WithQueries(q))
 		if res.StatusCode == http.StatusTooManyRequests {
 			time.Sleep(250 * time.Millisecond)
 			continue
 		}
 		if res.StatusCode != http.StatusOK {
-			ct.Fatalf(t, "backward /messages returned %d", res.StatusCode)
+			ct.Fatalf(t, "/messages?dir=%s returned %d", q.Get("dir"), res.StatusCode)
 		}
 		body := gjson.ParseBytes(client.ParseJSON(t, res))
 		for _, ev := range body.Get("chunk").Array() {

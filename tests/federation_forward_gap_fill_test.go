@@ -174,3 +174,81 @@ func TestFederationForwardMessagesDoesNotRepeatFailedGap(t *testing.T) {
 		ct.Errorf(t, "%d forward /messages requests sent the remote %d /backfill requests for one unfillable gap; a failed gap must be remembered", requests, extra)
 	}
 }
+
+// TestFederationForwardMessagesCrossesGapInHiddenHistory checks that a forward
+// /messages page does not stop at a gap in history which the reader may not see.
+//
+//	[before]--(joined)--[hidden 1]--[hidden 2]--(shared)--[after 1..3]--alice joins
+//	                        \          /
+//	                         '-[lost]--'
+//
+//	(joined), (shared) = the room's history visibility changes
+//	lost               = hs1 needs it, but no server has it
+//
+// Alice may read "before" and "after", but not what was sent while only members
+// could read the room. Nobody on hs1 was a member then, so hs1 has no reason to
+// fetch "lost", and the gap stays.
+//
+// Expected: the first page after "before" has all of "after". A page which ends at
+// the gap has only messages which alice may not see, so it is empty. The spec allows
+// that if the page has an "end" token, but a client which waits for something to
+// show before it asks again never gets past the gap.
+func TestFederationForwardMessagesCrossesGapInHiddenHistory(t *testing.T) {
+	deployment := complement.Deploy(t, 1)
+	defer deployment.Destroy(t)
+
+	var before string
+	var hidden, after []string
+	rr, roomID, cancel := newRealRoom(t, deployment, false, func(rr *realRoom) {
+		before = rr.event(t, "before", nil, 0, true).EventID()
+
+		rr.setHistoryVisibility(t, "joined")
+		hidden1 := rr.event(t, "hidden 1", nil, 0, true)
+		lost := rr.event(t, "lost", []string{hidden1.EventID()}, hidden1.Depth()+1, false)
+		stateAtGap := rr.room.AllCurrentState()
+		hidden2 := rr.event(t, "hidden 2", []string{lost.EventID(), hidden1.EventID()}, hidden1.Depth()+2, true)
+		hidden = []string{hidden1.EventID(), hidden2.EventID()}
+		rr.mu.Lock()
+		rr.lost[lost.EventID()] = true
+		rr.stateBefore[hidden2.EventID()] = stateAtGap
+		rr.mu.Unlock()
+
+		rr.setHistoryVisibility(t, "shared")
+		for i := 1; i <= 3; i++ {
+			after = append(after, rr.event(t, fmt.Sprintf("after %d", i), nil, 0, true).EventID())
+		}
+	})
+	defer cancel()
+	defer rr.logRequests(t)
+
+	// Scroll up to "before", so that hs1 fetches the room's history.
+	var scrolled []string
+	cursor := joinedPrevBatch(t, rr.alice, roomID)
+	for page := 0; page < 20 && cursor != "" && countOf(scrolled, before) == 0; page++ {
+		ids, end, _ := backwardPage(t, rr.alice, roomID, cursor, 20)
+		scrolled = append(scrolled, ids...)
+		cursor = end
+	}
+	if missing := missingFrom(append([]string{before}, after...), scrolled); len(missing) > 0 {
+		ct.Fatalf(t, "backward /messages did not return the messages alice may see: %v in %v", missing, scrolled)
+	}
+
+	// Go to "before", as a client does for "jump to date", and scroll down.
+	res := rr.alice.MustDo(t, "GET", []string{"_matrix", "client", "v3", "rooms", roomID, "context", before},
+		client.WithQueries(url.Values{"limit": []string{"0"}}))
+	ids, end, stillFetching := messagesPage(t, rr.alice, roomID, url.Values{
+		"dir":    []string{"f"},
+		"from":   []string{client.GetJSONFieldStr(t, client.ParseJSON(t, res), "end")},
+		"limit":  []string{"50"},
+		"filter": []string{`{"types":["m.room.message"]}`},
+	})
+	if stillFetching {
+		ct.Fatalf(t, "forward /messages is waiting for a gap which alice may not see")
+	}
+	if missing := missingFrom(after, ids); len(missing) > 0 {
+		ct.Errorf(t, "the forward page stopped at a gap which alice may not see: it is missing %v, has %v, and ends at %q", missing, ids, end)
+	}
+	if leaked := len(hidden) - len(missingFrom(hidden, append(scrolled, ids...))); leaked > 0 {
+		ct.Errorf(t, "/messages returned %d messages which alice may not see", leaked)
+	}
+}
