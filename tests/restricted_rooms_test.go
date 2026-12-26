@@ -509,9 +509,10 @@ func doTestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevels(t *testing.T, roomV
 	// Alice restricts the invite power level to moderators and promotes Bob to
 	// moderator.
 	state_key := ""
+	var powerLevelsEventID string
 	if roomVersion == "12" {
 		// Alice is a creator and cannot appear in the power levels
-		alice.SendEventSynced(t, room, b.Event{
+		powerLevelsEventID = alice.SendEventSynced(t, room, b.Event{
 			Type:     "m.room.power_levels",
 			StateKey: &state_key,
 			Content: map[string]interface{}{
@@ -523,7 +524,7 @@ func doTestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevels(t *testing.T, roomV
 		})
 	} else {
 		// rooms <v12 need alice to be in the power levels to retain power
-		alice.SendEventSynced(t, room, b.Event{
+		powerLevelsEventID = alice.SendEventSynced(t, room, b.Event{
 			Type:     "m.room.power_levels",
 			StateKey: &state_key,
 			Content: map[string]interface{}{
@@ -535,6 +536,10 @@ func doTestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevels(t *testing.T, roomV
 			},
 		})
 	}
+
+	// SendEventSynced only waits for hs1. Until hs2 has the new power levels, Bob
+	// cannot invite there and Charlie's join would go via hs1.
+	bob.MustSyncUntil(t, client.SyncReq{}, client.SyncTimelineHasEventID(room, powerLevelsEventID))
 
 	// Charlie joins the allowed room.
 	charlie.JoinRoom(t, allowed_room, []spec.ServerName{
